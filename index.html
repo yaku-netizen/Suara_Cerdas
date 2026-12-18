@@ -1,0 +1,4046 @@
+Penyebab masalah tersebut sudah ditemukan: sebelumnya mode multiplayer kuis hanya memakai **`BroadcastChannel`**, yang secara teknis hanya bisa berkomunikasi antar-tab di **satu browser/perangkat yang sama** dan tidak bisa menghubungkan perangkat berbeda (Laptop Proyektor ↔ HP Peserta). Selain itu, layar HP langsung menampilkan pesan *"Berhasil Bergabung"* tanpa menunggu konfirmasi dari layar proyektor.
+
+### Perbaikan yang Diterapkan pada Mode Kuis Cepat (Multiplayer Kelas)
+1. **Sinkronisasi Lintas Perangkat Real-Time (`MQTT over Secure WebSocket`) + `BroadcastChannel`**:
+   - Menambahkan pustaka **`MQTT.js`** yang terhubung melalui koneksi aman **`wss://broker.emqx.io:8084/mqtt`** (dengan *auto-failover* ke `wss://broker.hivemq.com:8884/mqtt`), sehingga **HP peserta dan Laptop proyektor dapat terhubung secara *real-time* lintas jaringan (Wi-Fi / 4G / 5G)** hanya dari satu file HTML ini.
+   - Tetap mempertahankan `BroadcastChannel` secara paralel dengan deduplikasi pesan sehingga pengujian 2 tab di satu laptop tetap berjalan instan (bahkan saat offline).
+2. **Validasi Handshake (`JOIN` → `JOIN_ACK`)**:
+   - HP peserta kini **menunggu konfirmasi resmi (`JOIN_ACK`)** dari layar proyektor sebelum menampilkan status *"✅ Berhasil Bergabung"*.
+   - Jika PIN salah, proyektor belum membuka room, atau koneksi terputus, HP akan menampilkan pesan gagal yang jelas disertai tombol **Coba Lagi** (bukan klaim palsu sudah bergabung).
+3. **Peningkatan UX Host & Peserta HP**:
+   - **Layar Proyektor**: Menampilkan indikator status server (*Online/Connecting*), daftar nama peserta HP yang masuk secara *live*, jumlah jawaban masuk per soal, tombol **"⏭️ Lihat Pembahasan"** (bisa lanjut cepat jika semua peserta sudah menjawab), serta **Podium Pemenang** yang disinkronkan ke seluruh HP.
+   - **Layar HP Peserta**: Dilengkapi kolom **Nama Peserta** langsung di halaman Gabung Room, tombol A/B/C/D beserta teks pilihan singkat, serta umpan balik **Benar/Salah & Skor Terkini** setelah setiap soal selesai.
+
+Simpan kode lengkap di bawah ini sebagai **`suara-cerdas.html`** dan buka langsung di browser laptop (Proyektor) dan HP (Peserta):
+
+```html
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Suara Cerdas: Misi Bilik Suara — Simulasi 3D Pemilu Indonesia</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js"></script>
+  <style>
+    :root {
+      --primary: #B71C1C;
+      --primary-dark: #8E0000;
+      --primary-light: #FFEBEE;
+      --white: #FAFAFA;
+      --surface: #FFFFFF;
+      --teal: #00838F;
+      --teal-light: #E0F7FA;
+      --gold: #FBC02D;
+      --green: #2E7D32;
+      --green-light: #E8F5E9;
+      --orange: #EF6C00;
+      --orange-light: #FFF3E0;
+      --text: #1E293B;
+      --muted: #64748B;
+      --border: #E2E8F0;
+      --shadow: 0 12px 32px rgba(15, 23, 42, 0.24);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+
+    input, select, textarea {
+      user-select: text;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: var(--text);
+    }
+
+    #three-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      z-index: 1;
+      touch-action: none;
+    }
+
+    .screen {
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      display: none;
+      flex-direction: column;
+      pointer-events: none;
+      padding-top: 46px;
+    }
+    .screen.active {
+      display: flex;
+    }
+    .interactive {
+      pointer-events: auto;
+    }
+
+    /* Buttons & Cards */
+    .btn {
+      border: none;
+      border-radius: 12px;
+      padding: 11px 15px;
+      font-family: inherit;
+      font-weight: 700;
+      font-size: 14px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      transition: transform 0.14s ease, box-shadow 0.14s ease;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--primary), #D32F2F);
+      color: #fff;
+      box-shadow: 0 6px 18px rgba(183, 28, 28, 0.35);
+    }
+    .btn-teal {
+      background: linear-gradient(135deg, var(--teal), #00ACC1);
+      color: #fff;
+      box-shadow: 0 6px 16px rgba(0, 131, 143, 0.3);
+    }
+    .btn-gold {
+      background: linear-gradient(135deg, #F59E0B, var(--gold));
+      color: #1E293B;
+      box-shadow: 0 6px 16px rgba(245, 158, 11, 0.3);
+    }
+    .btn-green {
+      background: linear-gradient(135deg, var(--green), #43A047);
+      color: #fff;
+      box-shadow: 0 6px 16px rgba(46, 125, 50, 0.3);
+    }
+    .btn-outline {
+      background: rgba(255,255,255,0.95);
+      color: var(--text);
+      border: 2px solid var(--border);
+    }
+    .btn-sm {
+      padding: 7px 11px;
+      font-size: 12px;
+      border-radius: 10px;
+    }
+
+    /* Audio & Top Controls */
+    .floating-controls {
+      position: fixed;
+      top: 8px;
+      right: 12px;
+      z-index: 60;
+      display: flex;
+      gap: 8px;
+    }
+    .icon-pill {
+      background: rgba(15, 23, 42, 0.82);
+      backdrop-filter: blur(8px);
+      color: #fff;
+      border: 1px solid rgba(255,255,255,0.22);
+      border-radius: 999px;
+      padding: 6px 11px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    /* MAIN MENU */
+    #screen-menu {
+      align-items: center;
+      justify-content: center;
+      padding: 52px 18px 18px;
+      background: radial-gradient(circle at top, rgba(183,28,28,0.25), rgba(15,23,42,0.72));
+    }
+    .menu-card {
+      width: 100%;
+      max-width: 440px;
+      background: rgba(250, 250, 250, 0.96);
+      backdrop-filter: blur(14px);
+      border-radius: 26px;
+      padding: 24px 22px;
+      box-shadow: var(--shadow);
+      border: 1px solid rgba(255,255,255,0.7);
+      max-height: 88vh;
+      overflow-y: auto;
+    }
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--primary-light);
+      color: var(--primary);
+      font-weight: 800;
+      font-size: 12px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+    .menu-title {
+      margin: 0;
+      font-size: 26px;
+      font-weight: 800;
+      line-height: 1.18;
+      color: #0F172A;
+    }
+    .menu-sub {
+      margin: 6px 0 16px;
+      font-size: 14px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+    .input-group {
+      margin-bottom: 14px;
+    }
+    .input-group label {
+      display: block;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      margin-bottom: 5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .input-field {
+      width: 100%;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 2px solid var(--border);
+      font-family: inherit;
+      font-size: 15px;
+      font-weight: 600;
+      background: #fff;
+      color: var(--text);
+      outline: none;
+    }
+    .input-field:focus { border-color: var(--teal); }
+    .menu-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .menu-meta {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px dashed var(--border);
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    /* TOP HUD (Story Mode) */
+    .story-hud {
+      width: 100%;
+      max-width: 700px;
+      margin: 0 auto;
+      padding: 0 10px;
+      pointer-events: auto;
+      flex-shrink: 0;
+    }
+    .hud-box {
+      background: rgba(15, 23, 42, 0.88);
+      backdrop-filter: blur(12px);
+      color: #fff;
+      border-radius: 14px;
+      padding: 7px 11px;
+      border: 1px solid rgba(255,255,255,0.14);
+      box-shadow: 0 6px 18px rgba(0,0,0,0.26);
+    }
+    .hud-top-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 5px;
+    }
+    .day-pill {
+      background: var(--primary);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 3px 9px;
+      border-radius: 999px;
+      letter-spacing: 0.03em;
+    }
+    .location-label {
+      font-size: 11.5px;
+      color: #CBD5E1;
+      font-weight: 600;
+      flex: 1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+    .stat-item {
+      background: rgba(255,255,255,0.08);
+      border-radius: 8px;
+      padding: 4px 7px;
+    }
+    .stat-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10.5px;
+      font-weight: 700;
+      margin-bottom: 3px;
+      color: #E2E8F0;
+    }
+    .stat-bar-bg {
+      height: 5px;
+      background: rgba(255,255,255,0.15);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .stat-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.3s;
+    }
+
+    /* UNIFIED STORY CARD */
+    .story-card-stage {
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      max-width: 700px;
+      margin: 0 auto;
+      padding: 8px 10px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      pointer-events: none;
+    }
+    .dialogue-card {
+      background: rgba(255, 255, 255, 0.97);
+      backdrop-filter: blur(12px);
+      border-radius: 22px;
+      padding: 13px 15px;
+      box-shadow: var(--shadow);
+      border: 2px solid rgba(255,255,255,0.9);
+      max-height: calc(100vh - 150px);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      pointer-events: auto;
+    }
+    .card-header-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .speaker-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+    .app-badge-dot {
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-weight: 800;
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+    .speaker-pill {
+      display: inline-block;
+      background: var(--primary);
+      color: #fff;
+      font-size: 11.5px;
+      font-weight: 800;
+      padding: 4px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 100%;
+    }
+    .channel-sub {
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* QUESTION / PROMPT BOX */
+    .question-scroll-box {
+      flex: 1 1 auto;
+      min-height: 115px;
+      max-height: 44vh;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
+      background: #F8FAFC;
+      border: 1.5px solid #CBD5E1;
+      border-radius: 16px;
+      padding: 13px 14px;
+      display: block;
+    }
+    .question-sender-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--primary);
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px dashed #CBD5E1;
+      gap: 8px;
+    }
+    .video-snippet-box {
+      background: linear-gradient(135deg, #1E293B, #334155);
+      color: #fff;
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .video-tag {
+      display: inline-block;
+      background: #EF4444;
+      color: #fff;
+      font-size: 10px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 6px;
+      margin-bottom: 3px;
+    }
+    .question-main-text {
+      font-size: 15.5px;
+      line-height: 1.58;
+      font-weight: 600;
+      color: #0F172A;
+      margin: 0;
+      word-break: break-word;
+    }
+
+    /* CHOICES AREA */
+    .choices-section {
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .choices-label {
+      font-size: 10.5px;
+      font-weight: 800;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .dialogue-choices {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 27vh;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
+    }
+    .choice-btn {
+      width: 100%;
+      text-align: left;
+      background: #FFFFFF;
+      border: 1.5px solid #CBD5E1;
+      border-radius: 10px;
+      padding: 7px 10px;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.32;
+      color: var(--text);
+      cursor: pointer;
+      transition: all 0.14s ease;
+      flex-shrink: 0;
+    }
+    .choice-btn:hover {
+      border-color: var(--teal);
+      background: var(--teal-light);
+    }
+    .choice-btn strong {
+      color: var(--primary);
+      margin-right: 4px;
+    }
+
+    /* SWIPE CARD */
+    .swipe-card {
+      width: 100%;
+      background: #fff;
+      border-radius: 14px;
+      border: 1.5px solid #CBD5E1;
+      padding: 14px;
+      box-shadow: 0 4px 12px rgba(15,23,42,0.08);
+      cursor: grab;
+      touch-action: none;
+      position: relative;
+      transition: transform 0.15s ease;
+    }
+    .swipe-stamp {
+      position: absolute;
+      top: 10px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      font-weight: 900;
+      font-size: 14px;
+      border: 3px solid;
+      opacity: 0;
+      pointer-events: none;
+      transform: rotate(-10deg);
+    }
+    .swipe-stamp.hoax { left: 10px; color: #DC2626; border-color: #DC2626; background: rgba(254,226,226,0.92); }
+    .swipe-stamp.valid { right: 10px; color: #16A34A; border-color: #16A34A; background: rgba(220,252,231,0.92); transform: rotate(10deg); }
+    .swipe-actions {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      gap: 8px;
+    }
+
+    /* BILIK SUARA 3D MINI-GAME HUD */
+    .bilik-hud {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      display: none;
+      flex-direction: column;
+      justify-content: space-between;
+      pointer-events: none;
+      padding: 46px 10px 10px;
+    }
+    .bilik-hud.active { display: flex; }
+    .bilik-top {
+      max-width: 640px;
+      width: 100%;
+      margin: 0 auto;
+      background: rgba(15, 23, 42, 0.9);
+      color: #fff;
+      border-radius: 14px;
+      padding: 9px 13px;
+      pointer-events: auto;
+      box-shadow: 0 8px 20px rgba(0,0,0,0.32);
+    }
+    .timer-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 800;
+      font-size: 13.5px;
+      margin-bottom: 3px;
+    }
+    .timer-badge {
+      background: var(--primary);
+      padding: 3px 9px;
+      border-radius: 8px;
+      font-variant-numeric: tabular-nums;
+      font-size: 13px;
+    }
+    .bilik-bottom {
+      max-width: 640px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      pointer-events: auto;
+    }
+    .bilik-zoom-bar {
+      display: none;
+      justify-content: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .bilik-zoom-bar.active {
+      display: flex;
+    }
+    .zoom-pill {
+      background: rgba(15, 23, 42, 0.85);
+      color: #fff;
+      border: 1px solid rgba(255,255,255,0.25);
+      border-radius: 999px;
+      padding: 5px 11px;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .bilik-hint {
+      background: rgba(255,255,255,0.95);
+      border-radius: 12px;
+      padding: 8px 12px;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text);
+      text-align: center;
+      box-shadow: 0 6px 18px rgba(0,0,0,0.2);
+    }
+    .bilik-btn-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    /* MODALS */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 70;
+      background: rgba(15, 23, 42, 0.72);
+      backdrop-filter: blur(5px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-backdrop.active { display: flex; }
+    .modal-card {
+      width: 100%;
+      max-width: 440px;
+      background: #fff;
+      border-radius: 24px;
+      padding: 20px;
+      box-shadow: var(--shadow);
+      animation: popIn 0.22s ease;
+      max-height: 90vh;
+      overflow-y: auto;
+    }
+    @keyframes popIn {
+      from { transform: scale(0.92); opacity: 0; }
+      to { transform: scale(1); opacity: 1; }
+    }
+    .mascot-header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 12px;
+    }
+    .mascot-svg-wrap {
+      width: 72px;
+      height: 72px;
+      flex-shrink: 0;
+      background: var(--primary-light);
+      border-radius: 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 6px;
+    }
+    .delta-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 10px 0 14px;
+    }
+    .delta-chip {
+      font-size: 12px;
+      font-weight: 800;
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+    .delta-pos { background: var(--green-light); color: var(--green); }
+    .delta-neg { background: var(--primary-light); color: var(--primary); }
+
+    /* ENDING SCREEN */
+    #screen-ending {
+      align-items: center;
+      justify-content: center;
+      padding: 52px 14px 14px;
+      background: rgba(15, 23, 42, 0.78);
+      backdrop-filter: blur(8px);
+      overflow-y: auto;
+    }
+    .ending-card {
+      width: 100%;
+      max-width: 500px;
+      background: #fff;
+      border-radius: 26px;
+      padding: 22px;
+      box-shadow: var(--shadow);
+      max-height: 88vh;
+      overflow-y: auto;
+    }
+    .ending-banner {
+      border-radius: 18px;
+      padding: 16px;
+      color: #fff;
+      text-align: center;
+      margin-bottom: 14px;
+    }
+    .badges-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
+      gap: 8px;
+      margin: 10px 0 16px;
+    }
+    .badge-tile {
+      background: #F8FAFC;
+      border: 2px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+      text-align: center;
+      font-size: 12px;
+    }
+    .badge-tile.unlocked {
+      background: #FEFCE8;
+      border-color: var(--gold);
+    }
+
+    /* QUIZ & ENCYCLOPEDIA SCREENS */
+    #screen-quiz, #screen-encyclopedia {
+      align-items: center;
+      justify-content: center;
+      padding: 52px 14px 14px;
+      background: rgba(15, 23, 42, 0.84);
+      backdrop-filter: blur(10px);
+    }
+    .panel-card {
+      width: 100%;
+      max-width: 640px;
+      background: #fff;
+      border-radius: 24px;
+      padding: 20px;
+      box-shadow: var(--shadow);
+      max-height: 86vh;
+      overflow-y: auto;
+    }
+    .kahoot-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .k-btn {
+      border: none;
+      border-radius: 12px;
+      padding: 11px 11px;
+      color: #fff;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      min-height: 50px;
+      transition: transform 0.12s, opacity 0.2s;
+    }
+    .k-btn:active { transform: scale(0.97); }
+    .k-A { background: #E11D48; }
+    .k-B { background: #0284C7; }
+    .k-C { background: #D97706; }
+    .k-D { background: #16A34A; }
+    .k-btn.dimmed { opacity: 0.35; }
+    .k-btn.correct-glow { box-shadow: 0 0 0 4px #1E293B, 0 0 20px #22C55E; opacity: 1 !important; }
+
+    .net-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 5px 11px;
+      border-radius: 999px;
+      margin: 6px 0;
+    }
+    .net-wait { background: #FEF3C7; color: #92400E; }
+    .net-ok { background: #DCFCE7; color: #166534; }
+    .net-err { background: #FEE2E2; color: #991B1B; }
+
+    /* TABS (Encyclopedia) */
+    .tab-row {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 8px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .tab-pill {
+      white-space: nowrap;
+      border: none;
+      background: #F1F5F9;
+      color: var(--muted);
+      padding: 8px 12px;
+      border-radius: 999px;
+      font-family: inherit;
+      font-weight: 700;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .tab-pill.active {
+      background: var(--primary);
+      color: #fff;
+    }
+    .ency-item {
+      background: #F8FAFC;
+      border-left: 4px solid var(--teal);
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 10px;
+    }
+    .ency-item h4 { margin: 0 0 4px; font-size: 14.5px; color: #0F172A; }
+    .ency-item p { margin: 0; font-size: 13.5px; line-height: 1.48; color: #334155; }
+
+    @media (max-width: 540px) {
+      .kahoot-grid { grid-template-columns: 1fr; }
+      .menu-card { padding: 18px 16px; }
+      .question-main-text { font-size: 14.5px; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- FULLSCREEN THREE.JS 3D CANVAS -->
+  <canvas id="three-canvas"></canvas>
+
+  <!-- AUDIO & QUICK MENU CONTROLS -->
+  <div class="floating-controls">
+    <button class="icon-pill" id="btn-audio" onclick="SoundEngine.toggleMute()">🔊 Suara: ON</button>
+    <button class="icon-pill" id="btn-home-quick" style="display:none;" onclick="confirmBackHome()">🏠 Menu</button>
+  </div>
+
+  <!-- 1. MAIN MENU SCREEN -->
+  <div id="screen-menu" class="screen active">
+    <div class="menu-card interactive">
+      <div class="brand-badge">🗳️ SIMULASI 3D EDUKASI PEMILU INDONESIA</div>
+      <h1 class="menu-title">Suara Cerdas:<br>Misi Bilik Suara</h1>
+      <p class="menu-sub">Jalani 7 hari krusial sebagai pemilih pemula di Kelurahan Harapan. Saring hoaks, tolak politik uang, dan coblos dengan sah di TPS 3D!</p>
+
+      <div class="input-group">
+        <label for="player-name-input">Nama Pemilih / Peserta</label>
+        <input type="text" id="player-name-input" class="input-field" placeholder="Masukkan namamu (misal: Nadia)" value="Pemilih Muda" maxlength="22" />
+      </div>
+
+      <div class="menu-actions">
+        <button class="btn btn-primary" onclick="startStoryMode()">
+          🎮 Mulai Misi 7 Hari (Mode Cerita 3D)
+        </button>
+        <button class="btn btn-teal" onclick="openQuizLobby()">
+          ⚡ Mode Kuis Cepat (Multiplayer Kelas • 20 Soal)
+        </button>
+        <button class="btn btn-outline" onclick="openEncyclopedia()">
+          📘 Ensiklopedia Pemilu & Aturan Sah/Tidak Sah
+        </button>
+      </div>
+
+      <div class="menu-meta">
+        <span>⏱️ 10–15 Menit Micro-Learning</span>
+        <span>⚖️ Mengacu UU No. 7/2017</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. STORY MODE SCREEN -->
+  <div id="screen-story" class="screen">
+    <div class="story-hud" id="story-hud">
+      <div class="hud-box">
+        <div class="hud-top-row">
+          <span class="day-pill" id="hud-day">HARI 1/7 • H-6</span>
+          <span class="location-label" id="hud-location">Kosan Harapan</span>
+        </div>
+        <div class="stats-grid">
+          <div class="stat-item">
+            <div class="stat-label"><span>🛡️ Integritas</span><span id="val-integrity">50</span></div>
+            <div class="stat-bar-bg"><div class="stat-bar-fill" id="bar-integrity" style="width:50%;background:#F59E0B;"></div></div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-label"><span>📚 Literasi</span><span id="val-literacy">50</span></div>
+            <div class="stat-bar-bg"><div class="stat-bar-fill" id="bar-literacy" style="width:50%;background:#F59E0B;"></div></div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-label"><span>🤝 Partisipasi</span><span id="val-participation">50</span></div>
+            <div class="stat-bar-bg"><div class="stat-bar-fill" id="bar-participation" style="width:50%;background:#F59E0B;"></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="story-card-stage" id="story-card-stage">
+      <div class="dialogue-card" id="unified-story-card"></div>
+    </div>
+  </div>
+
+  <!-- DAY 7 BILIK SUARA 3D MINI-GAME HUD -->
+  <div id="bilik-hud" class="bilik-hud">
+    <div class="bilik-top">
+      <div class="timer-row">
+        <span id="bilik-step-title">📦 MEJA PENDAFTARAN KPPS</span>
+        <span class="timer-badge" id="bilik-timer">⏱️ 00:30</span>
+      </div>
+      <div style="font-size:12.5px; color:#E2E8F0; line-height:1.38;" id="bilik-subtitle">Periksa dokumen dan ikuti alur pencoblosan yang sah.</div>
+    </div>
+
+    <div class="bilik-bottom">
+      <div class="bilik-zoom-bar" id="bilik-zoom-bar">
+        <button class="zoom-pill" onclick="World3D.adjustBilikZoom(0.4)">➖ Perkecil</button>
+        <button class="zoom-pill" onclick="World3D.resetBilikView()">🔄 Tampilan Utuh</button>
+        <button class="zoom-pill" onclick="World3D.adjustBilikZoom(-0.4)">➕ Perbesar</button>
+      </div>
+      <div class="bilik-hint" id="bilik-hint">Siapkan KTP-el dan Formulir C-Pemberitahuan Anda.</div>
+      <div class="bilik-btn-row" id="bilik-buttons"></div>
+    </div>
+  </div>
+
+  <!-- FACT CHECK MODAL -->
+  <div id="modal-factcheck" class="modal-backdrop">
+    <div class="modal-card">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
+        <div style="width:42px;height:42px;border-radius:12px;background:var(--teal-light);display:flex;align-items:center;justify-content:center;font-size:22px;">🔍</div>
+        <div>
+          <div style="font-size:11px;font-weight:800;color:var(--teal);text-transform:uppercase;">Basis Data Resmi KPU & Bawaslu</div>
+          <h3 style="margin:0;font-size:17px;">Hasil Pemindaian Cek Fakta</h3>
+        </div>
+      </div>
+      <div id="fc-badge" style="display:inline-block;padding:4px 10px;border-radius:8px;font-size:12px;font-weight:800;margin-bottom:10px;"></div>
+      <p id="fc-text" style="font-size:14.5px;line-height:1.58;color:#334155;margin:0 0 16px;background:#F8FAFC;padding:12px;border-radius:12px;border:1px solid var(--border);"></p>
+      <button class="btn btn-teal" style="width:100%;" onclick="StoryEngine.closeFactCheck()">Mengerti, Kembali ke Pilihan</button>
+    </div>
+  </div>
+
+  <!-- MASCOT FEEDBACK MODAL -->
+  <div id="modal-mascot" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="mascot-header">
+        <div class="mascot-svg-wrap" id="mascot-svg-slot"></div>
+        <div>
+          <div style="font-size:11px;font-weight:800;color:var(--primary);text-transform:uppercase;">Sura • Maskot Pemandu Pemilu</div>
+          <h3 id="mascot-title" style="margin:2px 0 0;font-size:17px;">Umpan Balik Edukatif</h3>
+        </div>
+      </div>
+      <div id="mascot-reply" style="display:none;background:#F1F5F9;padding:10px 12px;border-radius:12px;font-size:13.5px;margin-bottom:10px;border-left:3px solid var(--teal);"></div>
+      <p id="mascot-feedback" style="font-size:14.5px;line-height:1.58;color:#1E293B;margin:0;"></p>
+      <div class="delta-chips" id="mascot-deltas"></div>
+      <button class="btn btn-primary" style="width:100%;" id="mascot-continue-btn" onclick="StoryEngine.continueAfterFeedback()">Lanjutkan ➡️</button>
+    </div>
+  </div>
+
+  <!-- 3. ENDING & SHARE CARD SCREEN -->
+  <div id="screen-ending" class="screen">
+    <div class="ending-card interactive">
+      <div class="ending-banner" id="ending-banner">
+        <div style="font-size:42px;margin-bottom:4px;" id="ending-emoji">🏆</div>
+        <div style="font-size:12px;font-weight:800;letter-spacing:0.06em;text-transform:uppercase;opacity:0.9;" id="ending-tier">HASIL MISI 7 HARI</div>
+        <h2 style="margin:4px 0 4px;font-size:22px;" id="ending-title">Garda Terdepan Demokrasi</h2>
+        <div style="font-size:13px;font-weight:700;" id="ending-medal">Lencana Emas: Duta Demokrasi Cerdas</div>
+      </div>
+
+      <p id="ending-narrative" style="font-size:14px;line-height:1.55;color:#334155;margin:0 0 14px;"></p>
+
+      <div style="background:#F8FAFC;border-radius:14px;padding:12px;border:1px solid var(--border);margin-bottom:12px;">
+        <div style="display:flex;justify-content:space-between;font-size:13px;font-weight:700;margin-bottom:8px;">
+          <span>Status Suara TPS 04: <strong id="end-vote-status">SAH</strong></span>
+          <span>Rata-rata: <strong id="end-avg-score">90</strong>/100</span>
+        </div>
+        <div id="end-bars" style="display:flex;flex-direction:column;gap:6px;"></div>
+      </div>
+
+      <div style="font-size:13px;font-weight:800;color:#0F172A;">🏅 Koleksi Lencana Khusus (<span id="badge-count">0</span>/5)</div>
+      <div class="badges-grid" id="end-badges-grid"></div>
+
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <button class="btn btn-gold" onclick="generateShareCard()">📸 Buat & Unduh Kartu Bagikan (9:16)</button>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <button class="btn btn-primary" onclick="startStoryMode()">🔄 Main Lagi</button>
+          <button class="btn btn-outline" onclick="goHome()">🏠 Menu Utama</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SHARE CARD PREVIEW MODAL -->
+  <div id="modal-share" class="modal-backdrop">
+    <div class="modal-card" style="text-align:center;">
+      <h3 style="margin:0 0 10px;">Kartu Hasil Misi (9:16 Story)</h3>
+      <canvas id="share-canvas" width="540" height="960" style="width:100%;max-width:270px;border-radius:16px;box-shadow:0 8px 24px rgba(0,0,0,0.2);margin-bottom:12px;"></canvas>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-green" style="flex:1;" onclick="downloadShareCard()">⬇️ Unduh Gambar PNG</button>
+        <button class="btn btn-outline" onclick="document.getElementById('modal-share').classList.remove('active')">Tutup</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. QUIZ MULTIPLAYER KELAS SCREEN -->
+  <div id="screen-quiz" class="screen">
+    <div class="panel-card interactive" id="quiz-container"></div>
+  </div>
+
+  <!-- 5. ENCYCLOPEDIA SCREEN -->
+  <div id="screen-encyclopedia" class="screen">
+    <div class="panel-card interactive">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:20px;">📘 Ensiklopedia Pemilu</h2>
+        <button class="btn btn-outline btn-sm" onclick="goHome()">Kembali ✕</button>
+      </div>
+      <div class="tab-row" id="ency-tabs">
+        <button class="tab-pill active" onclick="renderEncyTab(0, this)">Asas & Lembaga</button>
+        <button class="tab-pill" onclick="renderEncyTab(1, this)">Daftar Pemilih (DPT/DPTb/DPK)</button>
+        <button class="tab-pill" onclick="renderEncyTab(2, this)">Sah vs Tidak Sah</button>
+        <button class="tab-pill" onclick="renderEncyTab(3, this)">Larangan & Sanksi</button>
+      </div>
+      <div id="ency-content"></div>
+    </div>
+  </div>
+
+<script>
+/* Polyfill roundRect */
+if (typeof CanvasRenderingContext2D !== 'undefined' && !CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, r) {
+    if (w < 2 * r) r = w / 2;
+    if (h < 2 * r) r = h / 2;
+    this.beginPath();
+    this.moveTo(x + r, y);
+    this.arcTo(x + w, y, x + w, y + h, r);
+    this.arcTo(x + w, y + h, x, y + h, r);
+    this.arcTo(x, y + h, x, y, r);
+    this.arcTo(x, y, x + w, y, r);
+    this.closePath();
+    return this;
+  };
+}
+
+function shuffleArray(arr) {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+/* ============================================================================
+   1. SOUND ENGINE (Web Audio API Synthesizer)
+   ============================================================================ */
+const SoundEngine = (() => {
+  let ctx = null;
+  let muted = false;
+
+  function ensureCtx() {
+    try {
+      if (!ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) ctx = new AC();
+      }
+      if (ctx && ctx.state === 'suspended') ctx.resume();
+    } catch (e) {}
+    return ctx;
+  }
+
+  function tone(freq, dur, type = 'sine', vol = 0.14, delay = 0) {
+    if (muted) return;
+    const c = ensureCtx();
+    if (!c) return;
+    try {
+      const t = c.currentTime + delay;
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.exponentialRampToValueAtTime(vol, t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain);
+      gain.connect(c.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+    } catch (e) {}
+  }
+
+  return {
+    toggleMute() {
+      muted = !muted;
+      document.getElementById('btn-audio').textContent = muted ? '🔇 Suara: OFF' : '🔊 Suara: ON';
+      if (!muted) this.click();
+    },
+    click() { tone(540, 0.06, 'triangle', 0.12); },
+    ping() { tone(880, 0.08, 'sine', 0.11); tone(1174, 0.12, 'sine', 0.11, 0.07); },
+    scan() { tone(420, 0.08, 'sawtooth', 0.06); tone(640, 0.1, 'sine', 0.1, 0.08); tone(960, 0.14, 'sine', 0.1, 0.16); },
+    paper() { tone(280, 0.09, 'triangle', 0.1); tone(390, 0.07, 'sine', 0.08, 0.05); },
+    pierce() { tone(160, 0.09, 'square', 0.16); tone(95, 0.11, 'triangle', 0.18, 0.03); },
+    success() { tone(523, 0.1, 'triangle', 0.14); tone(659, 0.1, 'triangle', 0.14, 0.08); tone(784, 0.22, 'triangle', 0.16, 0.16); },
+    warning() { tone(260, 0.14, 'sawtooth', 0.12); tone(210, 0.22, 'sawtooth', 0.12, 0.12); },
+    fanfare() {
+      [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.24, 'triangle', 0.16, i * 0.1));
+    }
+  };
+})();
+
+/* ============================================================================
+   2. GAME DATA: SCENARIOS & 20 QUIZ QUESTIONS
+   ============================================================================ */
+const BASE_PRE_TPS_SCENARIOS = [
+  {
+    id: 'SCN_DPTB',
+    clock: '10:15 WIB',
+    location: 'Kosan Harapan • Grup Chat',
+    sceneMode: 'ROOM',
+    uiType: 'chat_group',
+    appTitle: 'Grup Chat: Anak Rantau Kosan',
+    appSub: 'Ponsel Virtual • Raka, Dito, +12 lainnya',
+    avatarText: 'AK',
+    avatarColor: '#00838F',
+    sender: 'Raka — Teman Satu Kos',
+    message: '"Guys, sebentar lagi kan hari pencoblosan, tapi aku lagi magang di luar kota dan nggak sempat pulang kampung. Ya udah deh kayaknya aku auto-golput tahun ini, soalnya KTP-ku masih alamat daerah asal."',
+    factCheck: {
+      status: 'FAKTA HUKUM PEMILU',
+      color: '#00838F',
+      text: 'Pemilih yang sudah terdaftar dalam DPT dapat mengurus pindah memilih (Daftar Pemilih Tambahan / DPTb) ke PPS, PPK, atau KPU setempat dengan menunjukkan KTP-el dan dokumen bukti dukung (surat tugas kerja, surat keterangan belajar/magang, atau rawat inap).'
+    },
+    choices: [
+      {
+        text: 'Iya juga ya, kalau beda kota memang nggak bisa nyoblos. Ya sudah liburannya dipakai istirahat aja di kos.',
+        reply: 'Yah, sayang banget sih sebenarnya hak suaraku hangus tahun ini...',
+        feedback: 'Keliru! Pemilih yang sedang kuliah, bekerja, atau magang di luar domisili tetap dilindungi hak pilihnya melalui mekanisme Daftar Pemilih Tambahan (DPTb). Mengajak golput membuat angka partisipasi menurun.',
+        impact: { integrity: 0, literacy: -10, participation: -15 },
+        mascotPose: 'alert'
+      },
+      {
+        text: 'Tenang, datang aja langsung ke TPS dekat kos pas hari H bawa KTP-el, pasti langsung dikasih surat suara kok.',
+        reply: 'Serius langsung datang aja tanpa urus surat? Oke deh nanti aku coba pas hari H.',
+        feedback: 'Hati-hati! Datang langsung ke TPS luar domisili KTP-el tanpa mengurus DPTb terlebih dahulu akan ditolak oleh petugas KPPS. Pemilih DPK (menggunakan KTP-el langsung) hanya dilayani di TPS sesuai alamat KTP-el.',
+        impact: { integrity: 0, literacy: -15, participation: -5 },
+        mascotPose: 'alert'
+      },
+      {
+        text: 'Eh, jangan golput dulu! Selama kamu sudah terdaftar di DPT daerah asal, kamu bisa urus pindah memilih (DPTb) ke PPS/PPK atau KPU setempat dengan bawa bukti surat keterangan magang.',
+        reply: 'Raka: "Serius bisa? Kirain harus pulang kampung! Oke deh, besok pagi aku langsung ke kantor kelurahan/PPS terdekat bawa KTP sama surat magangku."',
+        feedback: 'Tepat Sekali! Pemilih yang terdaftar dalam DPT dapat mengurus formulir pindah memilih (DPTb) dengan menunjukkan KTP-el dan dokumen bukti dukung alasan pindah. Raka pun terselamatkan dari golput!',
+        impact: { integrity: 5, literacy: 15, participation: 15 },
+        mascotPose: 'thumb',
+        unlockFlag: 'navigasiRantau'
+      }
+    ]
+  },
+  {
+    id: 'SCN_SARA',
+    clock: '14:40 WIB',
+    location: 'Kosan Harapan • Linimasa Medsos',
+    sceneMode: 'ROOM',
+    uiType: 'social_feed',
+    appTitle: 'Linimasa Medsos: SosialKita',
+    appSub: 'Unggahan Viral • 48,2 rb tayangan',
+    avatarText: 'SK',
+    avatarColor: '#B71C1C',
+    sender: '@InfoFakta_Nusantara (Akun Anonim)',
+    mediaBadge: '🎥 VIDEO POTONGAN 0:12',
+    mediaHeadline: '"Kandidat Y Hina Tradisi Lokal?!"',
+    message: '"VIRAL!! Video potongan pidato Kandidat Y yang diduga menghina tradisi kelompok masyarakat tertentu! Jangan pilih pemimpin yang anti-budaya kita! Sebarkan biar semua tahu wajah aslinya!!"',
+    factCheck: {
+      status: 'TERINDIKASI MANIPULASI & SARA',
+      color: '#B71C1C',
+      text: 'Video berdurasi 12 detik ini dipotong di luar konteks pidato lengkap (yang sebenarnya memuji keberagaman). Selain itu, Pasal 280 ayat (1) UU Nomor 7 Tahun 2017 melarang keras kampanye yang menghina suku, agama, ras, dan antargolongan (SARA).'
+    },
+    choices: [
+      {
+        text: 'Tekan "Bagikan (Repost)" karena merasa tersinggung oleh isi kutipan video tersebut.',
+        reply: 'Kamu membagikan video potongan tersebut ke linimasa publik.',
+        feedback: 'Waspada! Menyebarkan potongan video provokatif tanpa verifikasi berarti ikut memperkuat kampanye hitam (black campaign) dan memecah belah masyarakat.',
+        impact: { integrity: -10, literacy: -15, participation: -10 },
+        mascotPose: 'alert'
+      },
+      {
+        text: 'Periksa keutuhan video asli (Cek Fakta), lalu tekan "Laporkan Konten (Report)" sebagai ujaran kebencian SARA.',
+        reply: 'Laporan terkirim ke sistem moderasi & kanal aduan konten kepemiluan.',
+        feedback: 'Manipulasi Terdeteksi! Video tersebut telah dipotong di luar konteks aslinya. Kampanye yang menghina SARA dan mengadu domba dilarang keras dalam Pasal 280 ayat (1) UU No. 7 Tahun 2017 tentang Pemilu.',
+        impact: { integrity: 10, literacy: 20, participation: 10 },
+        mascotPose: 'smile',
+        factKey: 'day2'
+      },
+      {
+        text: 'Menulis komentar balasan yang balik menyerang dan menghina pendukung Kandidat Y.',
+        reply: 'Kolom komentar berubah menjadi perang hujatan antarwarganet.',
+        feedback: 'Kurang tepat! Membalas provokasi dengan ujaran kebencian hanya memperkeruh ruang digital. Langkah terbaik adalah cek fakta lalu laporkan akun penyebar SARA.',
+        impact: { integrity: -5, literacy: -10, participation: -5 },
+        mascotPose: 'alert'
+      }
+    ]
+  },
+  {
+    id: 'SCN_PAKU',
+    clock: '19:05 WIB',
+    location: 'Kosan Harapan • Grup Keluarga',
+    sceneMode: 'ROOM',
+    uiType: 'chat_group',
+    appTitle: 'Grup Keluarga Besar Rukun',
+    appSub: 'Ponsel Virtual • Om Bambang, Ibu, +18',
+    avatarText: 'KR',
+    avatarColor: '#2E7D32',
+    sender: 'Om Bambang (Pesan Berantai)',
+    message: '"URGENT!! Info dari orang dalam kecamatan. Besok pas nyoblos jangan pakai paku yang disediakan di bilik suara karena ujungnya sudah diolesi zat kimia biar bekas coblosannya hilang pas dihitung. Bawa tusuk gigi sendiri dari rumah! Sebarkan ke semua grup!!"',
+    factCheck: {
+      status: 'HOAKS BERULANG (DISINFORMASI LOGISTIK)',
+      color: '#B71C1C',
+      text: 'Data Resmi KPU: Paku alat coblos resmi disediakan di setiap bilik suara dan diawasi ketat oleh KPPS, Saksi, serta Pengawas TPS. Menggunakan alat lain seperti pulpen atau tusuk gigi berisiko membuat surat suara rusak atau tidak sah.'
+    },
+    choices: [
+      {
+        text: 'Langsung meneruskan (forward) pesan tersebut ke grup teman kampus agar mereka waspada.',
+        reply: 'Kamu meneruskan pesan berantai Om Bambang ke grup kampus.',
+        feedback: 'Aduh! Kamu baru saja menyebarkan hoaks logistik klasik yang berulang setiap pemilu. Informasi tanpa verifikasi dari sumber resmi dapat memicu kepanikan dan surat suara tidak sah.',
+        impact: { integrity: -10, literacy: -15, participation: -10 },
+        mascotPose: 'alert'
+      },
+      {
+        text: 'Verifikasi di kanal resmi KPU (Cek Fakta), lalu balas sopan meluruskan di grup keluarga.',
+        reply: 'Kamu: "Izin meluruskan Om, tadi aku cek di kanal resmi KPU, info soal paku berzat kimia itu hoaks lama. Kita tetap wajib pakai paku resmi di bilik suara ya Om, soalnya kalau pakai tusuk gigi malah bisa bikin surat suara tidak sah."',
+        feedback: 'Data Ditemukan! Langkahmu memutus rantai hoaks di grup keluarga membuat Om Bambang dan kerabat lainnya batal membawa tusuk gigi ke bilik suara.',
+        impact: { integrity: 5, literacy: 15, participation: 15 },
+        mascotPose: 'thumb',
+        factKey: 'day3'
+      },
+      {
+        text: 'Mengabaikan pesan dan langsung menutup ponsel.',
+        reply: 'Beberapa anggota keluarga di grup mulai percaya dan berencana membawa tusuk gigi.',
+        feedback: 'Memang aman tidak ikut menyebar, tetapi membiarkan hoaks di grup terdekat tanpa meluruskan membuat kerabat berisiko salah prosedur saat hari pencoblosan.',
+        impact: { integrity: 0, literacy: 0, participation: -10 },
+        mascotPose: 'point'
+      }
+    ]
+  },
+  {
+    id: 'SCN_SWIPE',
+    clock: '16:20 WIB',
+    location: 'Kosan Harapan • Radar Fakta Pemilu',
+    sceneMode: 'ROOM',
+    uiType: 'swipe_cards',
+    appTitle: 'Radar Fakta Pemilu',
+    appSub: 'Geser Kiri: HOAKS | Geser Kanan: FAKTA',
+    avatarText: 'RF',
+    avatarColor: '#F59E0B',
+    cards: [
+      {
+        id: 'SW1',
+        source: 'Broadcast Medsos',
+        claim: 'TPS pada hari pemungutan suara hanya dibuka pukul 07.00 hingga 11.00 WIB karena efisiensi. Pemilih yang datang siang otomatis hangus hak pilihnya!',
+        isValid: false,
+        factText: 'HOAKS! Waktu standar pelayanan pemungutan suara di TPS berlangsung mulai pukul 07.00 hingga 13.00 waktu setempat.',
+        correctFeedback: 'Tepat! Jam operasional TPS adalah pukul 07.00–13.00 waktu setempat, bukan tutup pukul 11.00.',
+        wrongFeedback: 'Keliru! Ini informasi menyesatkan. TPS buka dari pukul 07.00 sampai 13.00 waktu setempat.'
+      },
+      {
+        id: 'SW2',
+        source: 'Kanal Resmi Informasi KPU',
+        claim: 'Pemilih yang memenuhi syarat tetapi belum terdaftar di DPT tetap bisa mencoblos sebagai Pemilih Khusus (DPK) pada pukul 12.00–13.00 dengan KTP-el di TPS sesuai alamat KTP-el selama surat suara tersedia.',
+        isValid: true,
+        factText: 'FAKTA VALID! Pemilih DPK dilayani pada 1 jam terakhir (12.00–13.00 waktu setempat) sesuai alamat KTP-el selama surat suara masih tersedia.',
+        correctFeedback: 'Benar! Pemilih DPK berhak menggunakan KTP-el di TPS sesuai domisili pada pukul 12.00–13.00.',
+        wrongFeedback: 'Ups, itu sebenarnya FAKTA VALID! Pemilih DPK tetap bisa menggunakan hak pilih di 1 jam terakhir menggunakan KTP-el.'
+      }
+    ]
+  },
+  {
+    id: 'SCN_NETRALITAS',
+    clock: '17:30 WIB',
+    location: 'Kosan Harapan • Direct Message',
+    sceneMode: 'ROOM',
+    uiType: 'dm',
+    appTitle: 'Pesan Pribadi (DM)',
+    appSub: 'Pak Hendra — Oknum Perangkat RW 05',
+    avatarText: 'PH',
+    avatarColor: '#475569',
+    sender: 'Pak Hendra — Oknum Perangkat Wilayah',
+    message: '"Selamat sore warga RW 05. Mengingatkan saat hari pencoblosan di bilik suara nanti, mohon dukungannya untuk Kandidat Z demi kelancaran bantuan sosial di wilayah kita. Jangan lupa foto surat suara setelah dicoblos sebagai bukti laporan ke grup RT ya."',
+    factCheck: {
+      status: 'PELANGGARAN ASAS RAHASIA & NETRALITAS',
+      color: '#EF6C00',
+      text: '1) Pemilih DILARANG mendokumentasikan (memfoto/merekam) hak pilih di bilik suara karena melanggar asas Rahasia. 2) Kepala desa/perangkat wilayah dan ASN dilarang membuat keputusan atau tindakan yang menguntungkan/merugikan peserta pemilu.'
+    },
+    choices: [
+      {
+        text: 'Membalas "Siap Pak, laksanakan!" dan berencana memotret surat suara di dalam bilik.',
+        reply: 'Pak Hendra: "Bagus, nanti kirim fotonya ke saya ya."',
+        feedback: 'Pelanggaran Berat! Memotret surat suara di dalam bilik suara melanggar asas kerahasiaan pemilu dan dilarang aturan pemungutan suara.',
+        impact: { integrity: -25, literacy: -10, participation: -5 },
+        mascotPose: 'alert'
+      },
+      {
+        text: 'Membalas sopan menolak perintah memfoto surat suara dan melaporkan pesan tersebut ke kanal pengaduan Bawaslu.',
+        reply: 'Kamu menolak dengan tegas dan melampirkan tangkapan layar ke pengaduan resmi Bawaslu.',
+        feedback: 'Tindakan Tepat! Pemilih dilarang memfoto pilihan di bilik suara, dan perangkat wilayah/ASN wajib bersikap netral serta dilarang mengaitkan bantuan sosial dengan dukungan politik.',
+        impact: { integrity: 25, literacy: 15, participation: 10 },
+        mascotPose: 'thumb',
+        unlockFlag: 'resistedPressure'
+      },
+      {
+        text: 'Mengikuti arahan diam-diam karena takut tidak mendapatkan bantuan sosial.',
+        reply: 'Kamu terdiam dan merasa tertekan menghadapi hari pemilihan.',
+        feedback: 'Ingat asas Bebas dan Rahasia! Hak bantuan sosial adalah program negara berdasarkan kriteria resmi, bukan alat barter suara oknum.',
+        impact: { integrity: -15, literacy: -5, participation: -10 },
+        mascotPose: 'alert'
+      }
+    ]
+  },
+  {
+    id: 'SCN_POLITIK_UANG',
+    clock: '21:15 WIB',
+    location: 'Teras Rumah • Tatap Muka',
+    sceneMode: 'TERRACE',
+    uiType: 'scene_3d',
+    appTitle: 'Teras Rumah (Tatap Muka)',
+    appSub: 'Malam Hari • Pukul 21:15 WIB',
+    avatarText: 'BJ',
+    avatarColor: '#1E40AF',
+    sender: 'Bang Jek — Tetangga & Korlap Kandidat X',
+    message: '"Malam, Dek. Sebentar lagi nyoblos ya? Nih, ada \'uang bensin\' Rp100.000 dari tim Kandidat Nomor 9. Lumayan buat jajan kopi. Nggak usah bilang siapa-siapa, nanti tinggal coblos nomor 9 aja di bilik. Gimana?"',
+    choices: [
+      {
+        text: '"Wah, lumayan banget Bang! Makasih ya, nanti aman saya coblos nomor 9."',
+        reply: 'Bang Jek tersenyum puas sambil menyerahkan amplop putih kepadamu.',
+        feedback: 'Hati-hati! Dalam UU No. 7 Tahun 2017 tentang Pemilu, baik pemberi maupun penerima politik uang dapat dikenakan sanksi pidana penjara dan denda. Integritas suaramu tergadai!',
+        impact: { integrity: -35, literacy: -5, participation: -10 },
+        mascotPose: 'alert'
+      },
+      {
+        text: '"Ambil aja duitnya, tapi nanti di bilik suara tetap coblos pilihan hati nurani."',
+        reply: 'Kamu mengantongi amplop Rp100.000 tersebut dengan niat memilih kandidat lain.',
+        feedback: 'Hati-hati! Dalam UU Pemilu, baik pemberi maupun penerima politik uang bisa dikenakan sanksi pidana. Selain itu, menerima uang meski tidak mencoblosnya tetap melanggengkan budaya korupsi.',
+        impact: { integrity: -30, literacy: -5, participation: -5 },
+        mascotPose: 'alert'
+      },
+      {
+        text: '"Maaf Bang, saya tolak ya. Bagi-bagi uang begini masuk pelanggaran pemilu. Saya mau milih murni berdasarkan visi-misi aja."',
+        reply: 'Bang Jek: "Waduh, keras juga prinsip anak muda sekarang. Ya sudah deh, kalau gitu saya permisi dulu."',
+        feedback: 'Keren! Menolak politik uang menjaga kemandirian suaramu agar pemimpin terpilih benar-benar bekerja untuk rakyat, bukan sibuk balik modal!',
+        impact: { integrity: 25, literacy: 10, participation: 10 },
+        mascotPose: 'thumb',
+        unlockFlag: 'rejectedMoney'
+      }
+    ]
+  }
+];
+
+const DAY_7_STEP = {
+  id: 'DAY_7_INCLUSION',
+  day: 7,
+  hMinus: 'HARI H (08:30 WIB)',
+  clock: '08:30 WIB',
+  location: 'TPS 04 Kelurahan Harapan • Antrean',
+  sceneMode: 'TPS_QUEUE',
+  uiType: 'scene_3d',
+  appTitle: 'Area Antrean TPS 04',
+  appSub: 'Hari Pemungutan Suara • Pukul 08:30 WIB',
+  avatarText: 'TP',
+  avatarColor: '#B71C1C',
+  sender: 'Dimas (Kakak Mbak Sari) & Petugas KPPS',
+  message: 'Dimas: "Permisi Pak KPPS, adik saya pengguna kursi roda dan tangannya agak kesulitan memegang paku. Boleh saya ikut masuk ke dalam bilik suara untuk membantu mencobloskan?"\n\nPetugas KPPS (ragu): "Wah, sepertinya tidak boleh Mas, asas pemilu kan rahasia, jadi harus masuk sendiri."',
+  choices: [
+    {
+      text: '"Benar kata Pak KPPS Mas, di bilik suara harus sendiri biar rahasia, nanti malah dianggap pelanggaran."',
+      reply: 'Mbak Sari tampak kesulitan dan khawatir hak pilihnya tidak tersalurkan.',
+      feedback: 'Kurang tepat! Pemilih penyandang disabilitas yang membutuhkan bantuan justru dijamin hak pendampingannya oleh UU Pemilu agar tidak kehilangan hak suaranya.',
+      impact: { integrity: 0, literacy: -10, participation: -15 },
+      mascotPose: 'alert'
+    },
+    {
+      text: '"Maaf Pak KPPS, pemilih disabilitas yang membutuhkan bantuan berhak didampingi oleh anggota KPPS atau orang yang dipercaya pemilih sendiri, asalkan mengisi formulir pendampingan dan wajib menjaga kerahasiaan pilihan."',
+      reply: 'Petugas KPPS: "Oh iya betul, terima kasih sudah mengingatkan! Mari Mas Dimas, silakan isi Formulir Pendamping Pemilih dulu, meja bilik kami juga ramah kursi roda."',
+      feedback: 'Luar Biasa! Berdasarkan UU No. 7 Tahun 2017, pemilih penyandang disabilitas berhak mendapatkan fasilitas aksesibel (meja ramah kursi roda / template Braille) serta pendampingan dengan mengisi formulir khusus dan menjaga kerahasiaan pilihan.',
+      impact: { integrity: 5, literacy: 20, participation: 15 },
+      mascotPose: 'thumb',
+      unlockFlag: 'sahabatInklusi'
+    },
+    {
+      text: '"Mending nggak usah nyoblos dulu Mbak, daripada nanti surat suaranya dianggap tidak sah."',
+      reply: 'Dimas dan Mbak Sari terlihat kecewa mendengar saranmu.',
+      feedback: 'Jangan sampai pemilih disabilitas kehilangan hak konstitusionalnya! Fasilitas aksesibel dan pendamping resmi tersedia di TPS.',
+      impact: { integrity: -5, literacy: -10, participation: -15 },
+      mascotPose: 'alert'
+    }
+  ]
+};
+
+const QUIZ_QUESTIONS = [
+  { cat: 'A: Asas & Penyelenggara', q: 'Berapa usia minimal Warga Negara Indonesia (WNI) untuk dapat terdaftar sebagai pemilih dalam pemilu?', opts: ['16 tahun', '17 tahun atau sudah/pernah kawin', '18 tahun', '21 tahun'], ans: 1, exp: 'Berdasarkan UU Pemilu, syarat pemilih adalah WNI yang genap berumur 17 tahun atau lebih pada hari pemungutan suara, sudah kawin, atau pernah kawin.' },
+  { cat: 'A: Asas & Penyelenggara', q: 'Asas pemilu yang berarti setiap pemilih bebas menentukan pilihannya tanpa paksaan dan tekanan dari pihak mana pun adalah...', opts: ['Langsung', 'Umum', 'Bebas', 'Jujur'], ans: 2, exp: 'Asas "Bebas" menjamin kemandirian pemilih dalam menentukan pilihannya sesuai hati nurani tanpa intervensi pihak lain.' },
+  { cat: 'A: Asas & Penyelenggara', q: 'Lembaga yang bertugas mengawasi seluruh tahapan penyelenggaraan pemilu dan menindak pelanggaran pemilu adalah...', opts: ['KPU', 'Bawaslu', 'DKPP', 'KPPS'], ans: 1, exp: 'Badan Pengawas Pemilihan Umum (Bawaslu) bertugas melakukan pencegahan dan penindakan terhadap pelanggaran serta sengketa proses pemilu.' },
+  { cat: 'A: Asas & Penyelenggara', q: 'Kelompok penyelenggara yang bertugas langsung melaksanakan pemungutan dan penghitungan suara di TPS adalah...', opts: ['PPK', 'PPS', 'KPPS', 'Pantarlih'], ans: 2, exp: 'Kelompok Penyelenggara Pemungutan Suara (KPPS) adalah petugas yang bekerja di Tempat Pemungutan Suara (TPS) pada hari pencoblosan.' },
+  { cat: 'A: Asas & Penyelenggara', q: 'Status anggota TNI dan Polri aktif dalam pemilihan umum di Indonesia adalah...', opts: ['Memiliki hak memilih dan dipilih', 'Hanya memiliki hak memilih', 'Tidak menggunakan hak memilih (netral)', 'Wajib menjadi petugas pengawas TPS'], ans: 2, exp: 'Sesuai ketentuan peraturan perundang-undangan, anggota TNI dan Polri tidak menggunakan hak memilihnya untuk menjaga netralitas alat pertahanan dan keamanan negara.' },
+  { cat: 'B: Daftar Pemilih & Administrasi', q: 'Daftar warga negara yang telah memenuhi syarat sebagai pemilih dan telah ditetapkan oleh KPU disebut...', opts: ['DPS', 'DPT', 'DPTb', 'DPK'], ans: 1, exp: 'Daftar Pemilih Tetap (DPT) adalah daftar pemilih tetap yang memiliki hak suara pada TPS tertentu.' },
+  { cat: 'B: Daftar Pemilih & Administrasi', q: 'Mahasiswa yang kuliah di luar kota asal KTP-el dan ingin mencoblos di kota tempatnya kuliah harus mengurus status pemilih...', opts: ['Daftar Pemilih Khusus (DPK)', 'Daftar Pemilih Tambahan (DPTb)', 'Daftar Pemilih Sementara (DPS)', 'Pemilih Pengganti'], ans: 1, exp: 'Pemilih yang sudah masuk DPT tetapi pindah memilih karena alasan tertentu (tugas belajar, bekerja, sakit, dll.) wajib mengurus formulir pindah memilih untuk masuk dalam DPTb.' },
+  { cat: 'B: Daftar Pemilih & Administrasi', q: 'Pemilih yang sudah memenuhi syarat tetapi belum terdaftar dalam DPT dan hanya bisa mencoblos menggunakan KTP-el pada 1 jam terakhir sebelum TPS tutup masuk dalam kategori...', opts: ['DPTb', 'DPK (Daftar Pemilih Khusus)', 'DPSHP', 'Pemilih Cadangan'], ans: 1, exp: 'Pemilih DPK dilayani pada pukul 12.00–13.00 waktu setempat di TPS sesuai alamat yang tertera pada KTP-el selama surat suara masih tersedia.' },
+  { cat: 'B: Daftar Pemilih & Administrasi', q: 'Dokumen identitas utama yang wajib dibawa pemilih saat datang ke TPS untuk menggunakan hak pilihnya adalah...', opts: ['Kartu Keluarga (KK) asli', 'SIM atau Kartu Pelajar', 'KTP-el atau Biodata Penduduk resmi', 'Akta Kelahiran'], ans: 2, exp: 'KTP elektronik (KTP-el) atau surat keterangan/biodata penduduk resmi dari Dukcapil merupakan identitas wajib untuk verifikasi pemilih di TPS.' },
+  { cat: 'B: Daftar Pemilih & Administrasi', q: 'Pemilih penyandang disabilitas yang membutuhkan bantuan di bilik suara boleh didampingi oleh...', opts: ['Saksi partai politik', 'Orang yang dipercaya pemilih atau anggota KPPS', 'Pemilih lain yang sedang mengantre', 'Petugas keamanan TPS'], ans: 1, exp: 'Pendamping dapat berasal dari anggota KPPS atau orang yang dipilih sendiri oleh pemilih disabilitas dengan mengisi formulir pendampingan dan wajib menjaga kerahasiaan pilihan.' },
+  { cat: 'C: Tata Cara & Keabsahan Suara', q: 'Pukul berapa waktu standar pelayanan pemungutan suara di TPS berlangsung?', opts: ['06.00 – 12.00 waktu setempat', '07.00 – 13.00 waktu setempat', '08.00 – 14.00 waktu setempat', '07.30 – 15.00 waktu setempat'], ans: 1, exp: 'Pemungutan suara di TPS dimulai pukul 07.00 dan berakhir pada pukul 13.00 waktu setempat.' },
+  { cat: 'C: Tata Cara & Keabsahan Suara', q: 'Apa yang harus dilakukan pemilih jika menemukan surat suara dalam keadaan sobek atau sudah tercoblos sebelum digunakan?', opts: ['Tetap mencoblos di kotak pilihan sendiri', 'Meminta penggantian surat suara baru kepada Ketua KPPS', 'Memasukkan surat suara kosong ke kotak suara', 'Membawa pulang surat suara tersebut'], ans: 1, exp: 'Pemilih berhak memeriksa kondisi surat suara dan meminta penggantian surat suara yang rusak/keliru coblos kepada Ketua KPPS sebanyak 1 kali.' },
+  { cat: 'C: Tata Cara & Keabsahan Suara', q: 'Manakah kondisi pencoblosan yang membuat surat suara pemilu presiden/kepala daerah dinyatakan TIDAK SAH?', opts: ['Mencoblos tepat di atas foto salah satu pasangan calon', 'Mencoblos tepat pada garis batas kotak pasangan calon', 'Mencoblos lebih dari satu kali pada kolom pasangan calon yang sama', 'Mencoblos pada dua kolom pasangan calon yang berbeda'], ans: 3, exp: 'Mencoblos di dua kolom kandidat berbeda membuat maksud pilihan tidak jelas sehingga surat suara dinyatakan tidak sah.' },
+  { cat: 'C: Tata Cara & Keabsahan Suara', q: 'Alat yang sah digunakan untuk memberikan tanda pilihan pada surat suara di dalam bilik suara adalah...', opts: ['Pulpen tinta hitam yang disediakan KPPS', 'Spidol permanen milik pribadi', 'Paku alat coblos yang disediakan di bilik suara', 'Stempel resmi KPPS'], ans: 2, exp: 'Pemberian suara dilakukan dengan cara mencoblos menggunakan paku yang telah disediakan resmi di dalam bilik suara.' },
+  { cat: 'C: Tata Cara & Keabsahan Suara', q: 'Apa tujuan utama pemilih mencelupkan salah satu jari ke dalam tinta khusus setelah memasukkan surat suara ke kotak suara?', opts: ['Sebagai syarat mengambil uang transportasi', 'Bukti telah menggunakan hak pilih dan mencegah pemilihan ganda', 'Menandakan partai politik yang dipilih', 'Syarat keabsahan penghitungan suara di TPS'], ans: 1, exp: 'Tinta pemilu menjadi tanda khusus yang sulit dihapus sementara waktu guna mencegah seseorang mencoblos lebih dari satu kali.' },
+  { cat: 'D: Pelanggaran & Etika Pemilih', q: 'Periode waktu 3 hari sebelum hari pemungutan suara di mana seluruh peserta pemilu dilarang melakukan aktivitas kampanye disebut...', opts: ['Masa Reses', 'Masa Tenang', 'Masa Sanggah', 'Masa Rekapitulasi'], ans: 1, exp: 'Masa tenang berlangsung selama 3 hari sebelum hari pencoblosan agar pemilih dapat mempertimbangkan pilihannya secara objektif tanpa tekanan kampanye.' },
+  { cat: 'D: Pelanggaran & Etika Pemilih', q: 'Tindakan memotret atau merekam surat suara yang telah dicoblos di dalam bilik suara merupakan pelanggaran terhadap asas...', opts: ['Umum', 'Adil', 'Rahasia', 'Efisien'], ans: 2, exp: 'Mempublikasikan atau memotret pilihan di bilik suara dilarang karena melanggar asas kerahasiaan pemilih dan rawan disalahgunakan sebagai bukti transaksi politik uang.' },
+  { cat: 'D: Pelanggaran & Etika Pemilih', q: 'Siapakah yang dapat dikenai sanksi pidana dalam kasus politik uang (money politics) pada masa tenang dan hari pemungutan suara?', opts: ['Hanya calon yang berkampanye', 'Hanya tim sukses yang membagikan uang', 'Pemberi maupun penerima politik uang', 'Hanya petugas TPS yang lalai'], ans: 2, exp: 'Dalam UU Pemilu, baik pihak yang menjanjikan/memberikan uang maupun pemilih yang menerima janji/pemberian tersebut terancam sanksi pidana pemilu.' },
+  { cat: 'D: Pelanggaran & Etika Pemilih', q: 'Aparatur Sipil Negara (ASN), Kepala Desa, dan Perangkat Desa wajib bersikap netral selama pemilu, yang artinya...', opts: ['Dilarang ikut memilih di TPS', 'Dilarang membuat keputusan atau tindakan yang menguntungkan/merugikan peserta pemilu', 'Wajib menjadi tim sukses petahana', 'Dilarang mengikuti sosialisasi kepemiluan'], ans: 1, exp: 'ASN dan perangkat desa tetap memiliki hak pilih di bilik suara, tetapi dilarang keras memihak, berkampanye, atau menggunakan fasilitas jabatan untuk peserta pemilu.' },
+  { cat: 'D: Pelanggaran & Etika Pemilih', q: 'Apa langkah paling tepat saat menerima pesan berantai berisi berita sensasional tentang pemilu di grup media sosial?', opts: ['Segera meneruskan ke grup lain agar orang lain tahu', 'Mempercayainya jika dikirim oleh kerabat dekat', 'Memeriksa kebenarannya melalui situs resmi KPU, Bawaslu, atau kanal cek fakta tepercaya', 'Langsung menghapus aplikasi media sosial'], ans: 2, exp: 'Verifikasi silang ke sumber resmi adalah langkah utama literasi digital untuk memutus penyebaran hoaks dan disinformasi kepemiluan.' }
+];
+
+/* ============================================================================
+   3. THREE.JS 3D WORLD ENGINE
+   ============================================================================ */
+const World3D = (() => {
+  const noop = {
+    setEnvironment() {},
+    updateCalendarDay() {},
+    showFoldedBallot() {},
+    showOpenBallot() {},
+    updateBallotPunches() {},
+    prepareBallotAboveBox() {},
+    dropBallotInBox() {},
+    showPinkyHand() {},
+    dipFingerInk() {},
+    resetDay7Props() {},
+    adjustBilikZoom() {},
+    resetBilikView() {}
+  };
+
+  if (typeof window.THREE === 'undefined') return noop;
+
+  try {
+    const canvas = document.getElementById('three-canvas');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#1e293b');
+    scene.fog = new THREE.Fog('#1e293b', 16, 42);
+
+    const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 3.2, 6.2);
+
+    const camTarget = new THREE.Vector3(0, 3.2, 6.2);
+    const lookCurrent = new THREE.Vector3(0, 1.2, 0);
+    const lookTarget = new THREE.Vector3(0, 1.2, 0);
+
+    const hemiLight = new THREE.HemisphereLight(0xffffff, 0x334155, 0.85);
+    scene.add(hemiLight);
+    const dirLight = new THREE.DirectionalLight(0xfffbeb, 1.0);
+    dirLight.position.set(5, 10, 6);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(1024, 1024);
+    scene.add(dirLight);
+    const accentLight = new THREE.PointLight(0xffb74d, 0.6, 15);
+    accentLight.position.set(-2, 3, 2);
+    scene.add(accentLight);
+
+    const roomGroup = new THREE.Group();
+    const terraceGroup = new THREE.Group();
+    const tpsGroup = new THREE.Group();
+    scene.add(roomGroup, terraceGroup, tpsGroup);
+
+    let ballotMesh = null;
+    let ballotCanvas = null;
+    let ballotCtx = null;
+    let ballotTexture = null;
+    let nailGroup = null;
+    let nailTargetPos = new THREE.Vector3(2.8, 1.12, -1.56);
+    let nailPlunge = 0;
+    let foldedBallotMesh = null;
+    let boxSlotBallot = null;
+    let boxDropActive = false;
+    let inkHandGroup = null;
+    let inkDipAnim = 0;
+    let bangJekGroup = null;
+    let kppsArm = null;
+    let countdownSignTex = null;
+    let countdownSignCtx = null;
+
+    let currentEnv = 'ROOM';
+    let bilikZoomOffset = 0;
+    let bilikPanX = 0;
+    let bilikPanZ = 0;
+    let isPointerDownOnCanvas = false;
+    let dragMoved = false;
+    let downX = 0, downY = 0;
+    let lastPanX = 0, lastPanY = 0;
+
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+
+    function mat(color, rough = 0.7, metal = 0.05) {
+      return new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal });
+    }
+
+    function makeSignTexture(w, h, bg, drawFn) {
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      const x = c.getContext('2d');
+      x.fillStyle = bg;
+      x.fillRect(0, 0, w, h);
+      drawFn(x, w, h);
+      const tex = new THREE.CanvasTexture(c);
+      tex.anisotropy = 4;
+      return { tex, c, x };
+    }
+
+    function createHumanoid(shirtColor, pantsColor, skinColor = '#E0AC69', hasWheelchair = false, prop = null) {
+      const g = new THREE.Group();
+      if (hasWheelchair) {
+        const wheelMat = mat('#1E293B', 0.4, 0.5);
+        [-0.36, 0.36].forEach(wx => {
+          const w = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.04, 8, 20), wheelMat);
+          w.rotation.y = Math.PI / 2;
+          w.position.set(wx, 0.34, 0);
+          g.add(w);
+        });
+        const seat = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.08, 0.55), mat('#334155'));
+        seat.position.set(0, 0.48, 0);
+        g.add(seat);
+        const back = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.55, 0.07), mat('#334155'));
+        back.position.set(0, 0.78, -0.25);
+        g.add(back);
+      } else {
+        [-0.14, 0.14].forEach(lx => {
+          const leg = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.75, 0.2), mat(pantsColor));
+          leg.position.set(lx, 0.375, 0);
+          leg.castShadow = true;
+          g.add(leg);
+        });
+      }
+      const yBase = hasWheelchair ? 0.52 : 0.75;
+      const torso = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.65, 0.3), mat(shirtColor));
+      torso.position.set(0, yBase + 0.32, 0);
+      torso.castShadow = true;
+      g.add(torso);
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 16), mat(skinColor, 0.6));
+      head.position.set(0, yBase + 0.82, 0);
+      head.castShadow = true;
+      g.add(head);
+      const hair = new THREE.Mesh(new THREE.SphereGeometry(0.23, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55), mat('#1E293B'));
+      hair.position.set(0, yBase + 0.84, -0.02);
+      g.add(hair);
+      [-0.34, 0.34].forEach((ax, idx) => {
+        const arm = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.5, 0.14), mat(shirtColor));
+        arm.position.set(ax, yBase + 0.35, idx === 1 && prop ? 0.18 : 0);
+        if (idx === 1 && prop) arm.rotation.x = -0.9;
+        arm.castShadow = true;
+        g.add(arm);
+      });
+      if (prop === 'envelope') {
+        const env = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.02, 0.16), mat('#FFFFFF', 0.4));
+        env.position.set(0.34, yBase + 0.32, 0.42);
+        g.add(env);
+      }
+      return g;
+    }
+
+    function buildRoom() {
+      const floor = new THREE.Mesh(new THREE.PlaneGeometry(14, 14), mat('#334155', 0.9));
+      floor.rotation.x = -Math.PI / 2;
+      floor.receiveShadow = true;
+      roomGroup.add(floor);
+
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(10, 5, 0.2), mat('#E2E8F0', 0.9));
+      wall.position.set(0, 2.5, -2.2);
+      wall.receiveShadow = true;
+      roomGroup.add(wall);
+
+      const deskTop = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.14, 1.8), mat('#8D6E63', 0.6));
+      deskTop.position.set(0, 1.0, -0.6);
+      deskTop.castShadow = true; deskTop.receiveShadow = true;
+      roomGroup.add(deskTop);
+      [[-1.7, -1.3], [1.7, -1.3], [-1.7, 0.1], [1.7, 0.1]].forEach(([x, z]) => {
+        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.0, 0.12), mat('#5D4037'));
+        leg.position.set(x, 0.5, z);
+        roomGroup.add(leg);
+      });
+
+      const lampBase = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 0.08, 16), mat('#00838F'));
+      lampBase.position.set(-1.3, 1.11, -0.9);
+      roomGroup.add(lampBase);
+      const lampPole = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.7, 8), mat('#475569'));
+      lampPole.position.set(-1.3, 1.45, -0.9);
+      roomGroup.add(lampPole);
+      const lampShade = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.28, 16), mat('#FBC02D'));
+      lampShade.position.set(-1.2, 1.8, -0.85);
+      lampShade.rotation.z = -0.3;
+      roomGroup.add(lampShade);
+
+      const mug = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.1, 0.22, 16), mat('#B71C1C'));
+      mug.position.set(1.25, 1.18, -0.4);
+      roomGroup.add(mug);
+
+      const cal = makeSignTexture(512, 256, '#FFFFFF', (x, w, h) => {
+        x.fillStyle = '#B71C1C'; x.fillRect(0, 0, w, 68);
+        x.fillStyle = '#FFFFFF'; x.font = 'bold 30px sans-serif'; x.textAlign = 'center';
+        x.fillText('MENUJU HARI PEMILU', w / 2, 44);
+        x.fillStyle = '#0F172A'; x.font = 'bold 84px sans-serif';
+        x.fillText('H-6', w / 2, 180);
+      });
+      countdownSignTex = cal.tex;
+      countdownSignCtx = cal.x;
+      const calBoard = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.9, 0.06), new THREE.MeshStandardMaterial({ map: cal.tex }));
+      calBoard.position.set(-1.3, 2.5, -2.07);
+      roomGroup.add(calBoard);
+
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.7, 8), mat('#CBD5E1', 0.3, 0.7));
+      pole.position.set(1.4, 1.4, -1.1);
+      roomGroup.add(pole);
+      const flagRed = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.14, 0.02), mat('#DC2626'));
+      flagRed.position.set(1.62, 1.66, -1.1);
+      const flagWhite = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.14, 0.02), mat('#FFFFFF'));
+      flagWhite.position.set(1.62, 1.52, -1.1);
+      roomGroup.add(flagRed, flagWhite);
+    }
+
+    function buildTerrace() {
+      const ground = new THREE.Mesh(new THREE.PlaneGeometry(24, 24), mat('#1E293B', 0.95));
+      ground.rotation.x = -Math.PI / 2;
+      ground.receiveShadow = true;
+      terraceGroup.add(ground);
+
+      const porch = new THREE.Mesh(new THREE.BoxGeometry(6.5, 0.3, 3.6), mat('#CBD5E1', 0.8));
+      porch.position.set(0, 0.15, -1.2);
+      porch.receiveShadow = true;
+      terraceGroup.add(porch);
+
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(6.5, 3.6, 0.25), mat('#F1F5F9', 0.9));
+      wall.position.set(0, 2.0, -2.9);
+      terraceGroup.add(wall);
+      const door = new THREE.Mesh(new THREE.BoxGeometry(1.1, 2.2, 0.1), mat('#5D4037'));
+      door.position.set(-1.3, 1.4, -2.75);
+      terraceGroup.add(door);
+
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.2, 4.0), mat('#7F1D1D'));
+      roof.position.set(0, 3.5, -1.0);
+      terraceGroup.add(roof);
+      [-2.9, 2.9].forEach(px => {
+        const pil = new THREE.Mesh(new THREE.BoxGeometry(0.24, 3.2, 0.24), mat('#E2E8F0'));
+        pil.position.set(px, 1.9, 0.4);
+        terraceGroup.add(pil);
+      });
+
+      const bench = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.12, 0.55), mat('#8D6E63'));
+      bench.position.set(1.6, 0.72, -1.8);
+      terraceGroup.add(bench);
+
+      bangJekGroup = createHumanoid('#1E40AF', '#0F172A', '#D99B66', false, 'envelope');
+      bangJekGroup.position.set(0.2, 0.3, -0.3);
+      bangJekGroup.rotation.y = 0.25;
+      terraceGroup.add(bangJekGroup);
+    }
+
+    function buildTPS() {
+      const grass = new THREE.Mesh(new THREE.PlaneGeometry(45, 45), mat('#4ADE80', 0.95));
+      grass.rotation.x = -Math.PI / 2;
+      grass.receiveShadow = true;
+      tpsGroup.add(grass);
+
+      const floor = new THREE.Mesh(new THREE.BoxGeometry(11, 0.08, 9), mat('#E2E8F0', 0.85));
+      floor.position.set(0, 0.04, 0);
+      floor.receiveShadow = true;
+      tpsGroup.add(floor);
+
+      const ramp = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.08, 2.8), mat('#38BDF8', 0.6));
+      ramp.position.set(-2.5, 0.05, 5.4);
+      ramp.rotation.x = 0.03;
+      tpsGroup.add(ramp);
+
+      [[-5.2, -4.2], [5.2, -4.2], [-5.2, 4.2], [5.2, 4.2]].forEach(([x, z]) => {
+        const p = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 3.6, 8), mat('#94A3B8', 0.3, 0.7));
+        p.position.set(x, 1.8, z);
+        tpsGroup.add(p);
+      });
+      for (let i = 0; i < 6; i++) {
+        const stripe = new THREE.Mesh(
+          new THREE.BoxGeometry(1.83, 0.14, 9.0),
+          mat(i % 2 === 0 ? '#DC2626' : '#FAFAFA', 0.5)
+        );
+        stripe.position.set(-4.58 + i * 1.83, 3.65, 0);
+        stripe.castShadow = true;
+        tpsGroup.add(stripe);
+      }
+
+      const bannerTex = makeSignTexture(1024, 220, '#FFFFFF', (x, w, h) => {
+        x.fillStyle = '#B71C1C'; x.fillRect(0, 0, w, 46);
+        x.fillStyle = '#B71C1C'; x.fillRect(0, h - 24, w, 24);
+        x.fillStyle = '#FFFFFF'; x.font = 'bold 26px sans-serif'; x.textAlign = 'center';
+        x.fillText('KOMISI PEMILIHAN UMUM', w / 2, 32);
+        x.fillStyle = '#0F172A'; x.font = 'bold 54px sans-serif';
+        x.fillText('TPS 04 • KELURAHAN HARAPAN', w / 2, 125);
+        x.fillStyle = '#00838F'; x.font = 'bold 28px sans-serif';
+        x.fillText('LUBER & JURDIL • RAMAH DISABILITAS', w / 2, 174);
+      }).tex;
+      const banner = new THREE.Mesh(new THREE.BoxGeometry(6.8, 1.1, 0.06), new THREE.MeshStandardMaterial({ map: bannerTex }));
+      banner.position.set(0, 3.0, 4.22);
+      tpsGroup.add(banner);
+
+      const dptTex = makeSignTexture(512, 512, '#FFFFFF', (x, w, h) => {
+        x.fillStyle = '#00838F'; x.fillRect(0, 0, w, 70);
+        x.fillStyle = '#FFFFFF'; x.font = 'bold 30px sans-serif'; x.textAlign = 'center';
+        x.fillText('PAPAN DPT & PASLON', w / 2, 46);
+        x.fillStyle = '#334155'; x.font = '22px sans-serif'; x.textAlign = 'left';
+        for (let r = 0; r < 8; r++) {
+          x.fillText(`0${r + 1}. Pemilih Terdaftar Kel. Harapan`, 32, 120 + r * 44);
+        }
+      }).tex;
+      const dptBoard = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.5, 0.08), new THREE.MeshStandardMaterial({ map: dptTex }));
+      dptBoard.position.set(-4.3, 1.5, 2.2);
+      dptBoard.rotation.y = 0.4;
+      tpsGroup.add(dptBoard);
+
+      const mbakSari = createHumanoid('#EC4899', '#1E293B', '#E0AC69', true);
+      mbakSari.position.set(-2.5, 0.08, 3.2);
+      mbakSari.rotation.y = 0.2;
+      tpsGroup.add(mbakSari);
+
+      const dimas = createHumanoid('#0284C7', '#1E293B', '#D99B66', false);
+      dimas.position.set(-1.65, 0.08, 3.3);
+      dimas.rotation.y = -0.15;
+      tpsGroup.add(dimas);
+
+      const kppsDesk = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.8, 1.1), mat('#FFFFFF', 0.7));
+      kppsDesk.position.set(-1.5, 0.44, 0.6);
+      kppsDesk.castShadow = true; kppsDesk.receiveShadow = true;
+      tpsGroup.add(kppsDesk);
+      const kppsCloth = new THREE.Mesh(new THREE.BoxGeometry(2.64, 0.4, 1.14), mat('#B71C1C'));
+      kppsCloth.position.set(-1.5, 0.66, 0.6);
+      tpsGroup.add(kppsCloth);
+
+      const kppsOfficer = createHumanoid('#FFFFFF', '#0F172A', '#E0AC69', false);
+      kppsOfficer.position.set(-1.5, 0.08, -0.25);
+      tpsGroup.add(kppsOfficer);
+      kppsArm = kppsOfficer;
+
+      const ktpProp = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.02, 0.2), mat('#0284C7'));
+      ktpProp.position.set(-1.9, 0.87, 0.7);
+      const cFormProp = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.02, 0.48), mat('#F8FAFC'));
+      cFormProp.position.set(-1.2, 0.87, 0.65);
+      tpsGroup.add(ktpProp, cFormProp);
+
+      const boothGroup = new THREE.Group();
+      boothGroup.position.set(2.8, 0.08, -1.6);
+      tpsGroup.add(boothGroup);
+
+      const boothTable = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.85, 1.1), mat('#A16207', 0.75));
+      boothTable.position.set(0, 0.425, 0);
+      boothTable.castShadow = true; boothTable.receiveShadow = true;
+      boothGroup.add(boothTable);
+
+      const shieldBack = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.72, 0.06), mat('#F8FAFC'));
+      shieldBack.position.set(0, 1.21, -0.52);
+      const shieldLeft = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.72, 1.1), mat('#F1F5F9'));
+      shieldLeft.position.set(-0.87, 1.21, 0);
+      const shieldRight = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.72, 1.1), mat('#F1F5F9'));
+      shieldRight.position.set(0.87, 1.21, 0);
+      boothGroup.add(shieldBack, shieldLeft, shieldRight);
+
+      const foamPad = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.04, 0.86), mat('#1E293B', 0.95));
+      foamPad.position.set(0, 0.87, 0.04);
+      boothGroup.add(foamPad);
+
+      ballotCanvas = document.createElement('canvas');
+      ballotCanvas.width = 1024;
+      ballotCanvas.height = 640;
+      ballotCtx = ballotCanvas.getContext('2d');
+      ballotTexture = new THREE.CanvasTexture(ballotCanvas);
+      ballotTexture.anisotropy = 4;
+
+      ballotMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.24, 0.78),
+        new THREE.MeshStandardMaterial({ map: ballotTexture, roughness: 0.85, transparent: true })
+      );
+      ballotMesh.rotation.x = -Math.PI / 2;
+      ballotMesh.position.set(0, 0.895, 0.04);
+      ballotMesh.visible = false;
+      boothGroup.add(ballotMesh);
+
+      foldedBallotMesh = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.03, 0.38), mat('#FAFAFA', 0.8));
+      foldedBallotMesh.position.set(0, 0.91, 0.04);
+      boothGroup.add(foldedBallotMesh);
+
+      nailGroup = new THREE.Group();
+      const nailHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.22, 12), mat('#DC2626'));
+      nailHandle.position.y = 0.16;
+      const nailTip = new THREE.Mesh(new THREE.ConeGeometry(0.014, 0.14, 12), mat('#CBD5E1', 0.2, 0.8));
+      nailTip.rotation.x = Math.PI;
+      nailTip.position.y = 0.02;
+      nailGroup.add(nailHandle, nailTip);
+      nailGroup.position.set(2.8, 1.25, -1.56);
+      nailGroup.visible = false;
+      tpsGroup.add(nailGroup);
+
+      const boxTable = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.72, 1.0), mat('#8D6E63'));
+      boxTable.position.set(0.85, 0.36, 1.8);
+      tpsGroup.add(boxTable);
+
+      const ballotBox = new THREE.Mesh(
+        new THREE.BoxGeometry(0.58, 0.65, 0.58),
+        new THREE.MeshStandardMaterial({ color: '#E2E8F0', transparent: true, opacity: 0.55, roughness: 0.25 })
+      );
+      ballotBox.position.set(0.42, 1.05, 1.8);
+      tpsGroup.add(ballotBox);
+
+      const boxFrame = new THREE.LineSegments(
+        new THREE.EdgesGeometry(new THREE.BoxGeometry(0.59, 0.66, 0.59)),
+        new THREE.LineBasicMaterial({ color: '#0F172A' })
+      );
+      boxFrame.position.copy(ballotBox.position);
+      tpsGroup.add(boxFrame);
+
+      const boxSeal = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.02), mat('#B71C1C'));
+      boxSeal.position.set(0.42, 1.05, 2.1);
+      tpsGroup.add(boxSeal);
+
+      const boxSlot = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.025, 0.045), mat('#0F172A'));
+      boxSlot.position.set(0.42, 1.38, 1.8);
+      tpsGroup.add(boxSlot);
+
+      boxSlotBallot = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.022, 0.16), mat('#FFFFFF'));
+      boxSlotBallot.position.set(0.42, 1.66, 1.8);
+      boxSlotBallot.visible = false;
+      tpsGroup.add(boxSlotBallot);
+
+      const inkBottle = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.12, 0.24, 16), mat('#4C1D95', 0.3));
+      inkBottle.position.set(1.30, 0.84, 1.8);
+      const inkRim = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.065, 0.06, 16), mat('#1E1B4B'));
+      inkRim.position.set(1.30, 0.98, 1.8);
+      tpsGroup.add(inkBottle, inkRim);
+
+      inkHandGroup = new THREE.Group();
+      const skinMat = mat('#E0AC69', 0.55);
+
+      const wrist = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.18, 0.07), mat('#0284C7'));
+      wrist.position.set(-0.02, 0.16, 0);
+      const palm = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.16, 0.075), skinMat);
+      palm.position.set(0, 0.01, 0);
+      inkHandGroup.add(wrist, palm);
+
+      const thumb = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.024, 0.10, 10), skinMat);
+      thumb.position.set(-0.15, -0.02, 0.03);
+      thumb.rotation.z = 0.7;
+      inkHandGroup.add(thumb);
+
+      [
+        { x: -0.095, len: 0.09 },
+        { x: -0.032, len: 0.095 },
+        { x: 0.032, len: 0.09 }
+      ].forEach(f => {
+        const curledTop = new THREE.Mesh(new THREE.CylinderGeometry(0.020, 0.022, f.len, 10), skinMat);
+        curledTop.position.set(f.x, -0.075, 0.035);
+        curledTop.rotation.x = 1.25;
+        inkHandGroup.add(curledTop);
+      });
+
+      const pinkyShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.019, 0.16, 12), skinMat);
+      pinkyShaft.position.set(0.10, -0.13, 0);
+      const pinkyTip = new THREE.Mesh(new THREE.SphereGeometry(0.0185, 12, 12), mat('#E0AC69', 0.55));
+      pinkyTip.position.set(0.10, -0.21, 0);
+      pinkyTip.name = 'pinkyTip';
+      const pinkyInkCoat = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.0185, 0.07, 12), mat('#E0AC69', 0.55));
+      pinkyInkCoat.position.set(0.10, -0.175, 0);
+      pinkyInkCoat.name = 'pinkyInkCoat';
+      inkHandGroup.add(pinkyShaft, pinkyTip, pinkyInkCoat);
+
+      inkHandGroup.position.set(1.20, 1.46, 1.8);
+      inkHandGroup.rotation.y = -0.25;
+      inkHandGroup.visible = false;
+      tpsGroup.add(inkHandGroup);
+    }
+
+    function redrawBallot(condition, punches) {
+      const c = ballotCanvas;
+      const x = ballotCtx;
+      const w = c.width, h = c.height;
+
+      x.clearRect(0, 0, w, h);
+      x.fillStyle = '#FAFAFA';
+      x.fillRect(0, 0, w, h);
+
+      function drawBallotContent(targetCtx, blurMode = false) {
+        targetCtx.save();
+        if (blurMode) targetCtx.globalAlpha = 0.42;
+        targetCtx.strokeStyle = '#0F172A';
+        targetCtx.lineWidth = 6;
+        targetCtx.strokeRect(12, 12, w - 24, h - 24);
+
+        targetCtx.fillStyle = '#B71C1C';
+        targetCtx.fillRect(18, 18, w - 36, 72);
+        targetCtx.fillStyle = '#FFFFFF';
+        targetCtx.font = 'bold 28px sans-serif';
+        targetCtx.textAlign = 'center';
+        targetCtx.fillText('SURAT SUARA SIMULASI • TPS 04 KELURAHAN HARAPAN', w / 2, 64);
+
+        const boxes = [
+          { num: '01', x0: 60, w: 410, color: '#00838F', names: 'ARYA & NADIA', motto: 'Transparan & Muda Berkarya' },
+          { num: '02', x0: 554, w: 410, color: '#B71C1C', names: 'BAGAS & SINTA', motto: 'Sejahtera & Berdaya Saing' }
+        ];
+
+        boxes.forEach((b, idx) => {
+          targetCtx.fillStyle = '#FFFFFF';
+          targetCtx.fillRect(b.x0, 115, b.w, 445);
+          targetCtx.strokeStyle = '#1E293B';
+          targetCtx.lineWidth = 6;
+          targetCtx.strokeRect(b.x0, 115, b.w, 445);
+
+          targetCtx.fillStyle = b.color;
+          targetCtx.fillRect(b.x0, 115, 95, 76);
+          targetCtx.fillStyle = '#FFFFFF';
+          targetCtx.font = 'bold 46px sans-serif';
+          targetCtx.textAlign = 'center';
+          targetCtx.fillText(b.num, b.x0 + 47, 168);
+
+          const cx = b.x0 + b.w / 2;
+          targetCtx.fillStyle = '#F1F5F9';
+          targetCtx.fillRect(b.x0 + 25, 205, b.w - 50, 215);
+
+          targetCtx.fillStyle = b.color;
+          targetCtx.beginPath(); targetCtx.arc(cx - 58, 390, 52, Math.PI, 0); targetCtx.fill();
+          targetCtx.fillStyle = '#E0AC69';
+          targetCtx.beginPath(); targetCtx.arc(cx - 58, 305, 36, 0, Math.PI * 2); targetCtx.fill();
+          targetCtx.fillStyle = '#1E293B';
+          targetCtx.beginPath(); targetCtx.arc(cx - 58, 294, 37, Math.PI, 0); targetCtx.fill();
+
+          targetCtx.fillStyle = idx === 0 ? '#0F172A' : '#334155';
+          targetCtx.beginPath(); targetCtx.arc(cx + 58, 390, 52, Math.PI, 0); targetCtx.fill();
+          targetCtx.fillStyle = '#E0AC69';
+          targetCtx.beginPath(); targetCtx.arc(cx + 58, 305, 36, 0, Math.PI * 2); targetCtx.fill();
+          targetCtx.fillStyle = '#1E293B';
+          targetCtx.beginPath(); targetCtx.arc(cx + 58, 294, 37, Math.PI, 0); targetCtx.fill();
+
+          targetCtx.fillStyle = '#0F172A';
+          targetCtx.font = 'bold 32px sans-serif';
+          targetCtx.fillText(b.names, cx, 470);
+          targetCtx.fillStyle = '#64748B';
+          targetCtx.font = '21px sans-serif';
+          targetCtx.fillText(b.motto, cx, 510);
+        });
+
+        targetCtx.fillStyle = '#475569';
+        targetCtx.font = 'bold 20px sans-serif';
+        targetCtx.textAlign = 'center';
+        targetCtx.fillText('COBLOS SATU KALI PADA NOMOR URUT, FOTO, ATAU NAMA PASANGAN CALON', w / 2, 602);
+        targetCtx.restore();
+      }
+
+      if (condition === 'BURAM') {
+        x.save();
+        if ('filter' in x) x.filter = 'blur(3.2px)';
+        drawBallotContent(x, false);
+        x.restore();
+        x.save();
+        x.translate(14, 7);
+        drawBallotContent(x, true);
+        x.restore();
+        x.save();
+        x.fillStyle = 'rgba(255,255,255,0.35)';
+        x.fillRect(0, 0, w, h);
+        x.fillStyle = '#DC2626';
+        x.font = 'bold 22px sans-serif';
+        x.textAlign = 'center';
+        x.fillText('⚠️ CETAKAN BURAM / LUNTUR TIDAK JELAS', w / 2, 345);
+        x.restore();
+      } else {
+        drawBallotContent(x, false);
+      }
+
+      if (condition === 'SOBEK') {
+        x.save();
+        x.globalCompositeOperation = 'destination-out';
+        x.beginPath();
+        x.moveTo(w - 190, 0);
+        x.lineTo(w, 0);
+        x.lineTo(w, 290);
+        x.lineTo(w - 65, 220);
+        x.lineTo(w - 125, 165);
+        x.lineTo(w - 90, 95);
+        x.closePath();
+        x.fill();
+        x.restore();
+
+        x.save();
+        x.strokeStyle = '#DC2626';
+        x.lineWidth = 5;
+        x.setLineDash([10, 6]);
+        x.beginPath();
+        x.moveTo(w - 190, 4);
+        x.lineTo(w - 90, 95);
+        x.lineTo(w - 125, 165);
+        x.lineTo(w - 65, 220);
+        x.lineTo(w - 4, 290);
+        x.stroke();
+        x.fillStyle = '#DC2626';
+        x.font = 'bold 20px sans-serif';
+        x.textAlign = 'center';
+        x.fillText('⚠️ KERTAS SOBEK', 760, 265);
+        x.restore();
+      }
+
+      if (condition === 'KUSUT') {
+        x.save();
+        const creases = [
+          [40, 20, 480, 620], [520, 15, 140, 610], [600, 30, 980, 580],
+          [970, 50, 420, 590], [20, 310, 1000, 250], [30, 490, 990, 410]
+        ];
+        creases.forEach(([x1, y1, x2, y2]) => {
+          x.strokeStyle = 'rgba(15, 23, 42, 0.34)';
+          x.lineWidth = 7;
+          x.beginPath(); x.moveTo(x1, y1); x.lineTo(x2, y2); x.stroke();
+          x.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+          x.lineWidth = 2.5;
+          x.beginPath(); x.moveTo(x1 + 3, y1 + 3); x.lineTo(x2 + 3, y2 + 3); x.stroke();
+        });
+        x.fillStyle = 'rgba(254, 226, 226, 0.88)';
+        x.fillRect(310, 298, 404, 42);
+        x.fillStyle = '#DC2626';
+        x.font = 'bold 20px sans-serif';
+        x.textAlign = 'center';
+        x.fillText('⚠️ KERTAS KUSUT / TERLIPAT PARAH', w / 2, 326);
+        x.restore();
+      }
+
+      if (condition === 'BERLUBANG') {
+        x.save();
+        x.globalCompositeOperation = 'destination-out';
+        x.beginPath(); x.arc(265, 325, 24, 0, Math.PI * 2); x.fill();
+        x.restore();
+        x.save();
+        x.strokeStyle = '#DC2626';
+        x.lineWidth = 4;
+        x.beginPath(); x.arc(265, 325, 25, 0, Math.PI * 2); x.stroke();
+        x.fillStyle = '#DC2626';
+        x.font = 'bold 19px sans-serif';
+        x.textAlign = 'center';
+        x.fillText('⚠️ SUDAH BERLUBANG!', 265, 286);
+        x.restore();
+      }
+
+      if (condition === 'NODA') {
+        x.save();
+        x.fillStyle = 'rgba(15, 23, 42, 0.88)';
+        x.beginPath(); x.ellipse(735, 330, 52, 34, 0.3, 0, Math.PI * 2); x.fill();
+        x.beginPath(); x.arc(782, 360, 22, 0, Math.PI * 2); x.fill();
+        x.beginPath(); x.arc(690, 305, 16, 0, Math.PI * 2); x.fill();
+        x.fillStyle = '#DC2626';
+        x.font = 'bold 20px sans-serif';
+        x.textAlign = 'center';
+        x.fillText('⚠️ NODA TINTA MENGGANGGU', 745, 276);
+        x.restore();
+      }
+
+      punches.forEach(p => {
+        const px = p.u * w;
+        const py = (1 - p.v) * h;
+        x.save();
+        x.fillStyle = '#0F172A';
+        x.beginPath(); x.arc(px, py, 13, 0, Math.PI * 2); x.fill();
+        x.strokeStyle = '#FFFFFF';
+        x.lineWidth = 3;
+        for (let a = 0; a < 6; a++) {
+          const ang = (a / 6) * Math.PI * 2;
+          x.beginPath();
+          x.moveTo(px + Math.cos(ang) * 8, py + Math.sin(ang) * 8);
+          x.lineTo(px + Math.cos(ang) * 20, py + Math.sin(ang) * 20);
+          x.stroke();
+        }
+        x.restore();
+      });
+
+      ballotTexture.needsUpdate = true;
+    }
+
+    function updateBilikCamera() {
+      const aspect = window.innerWidth / window.innerHeight;
+      const vFOV = (50 * Math.PI) / 180;
+      const tanHalfV = Math.tan(vFOV / 2);
+      const tanHalfH = tanHalfV * aspect;
+
+      const distWidth = (1.38 / 2) / (tanHalfH * 0.90);
+      const distHeight = (0.94 / 2) / (tanHalfV * 0.50);
+      const baseDist = Math.max(distWidth, distHeight, 1.55);
+      const dist = Math.max(0.85, Math.min(4.8, baseDist + bilikZoomOffset));
+
+      const lookX = 2.8 + bilikPanX;
+      const lookZ = -1.56 + bilikPanZ;
+      camTarget.set(lookX, 0.975 + dist, lookZ + dist * 0.14);
+      lookTarget.set(lookX, 0.975, lookZ);
+    }
+
+    buildRoom();
+    buildTerrace();
+    buildTPS();
+
+    function setEnvironment(mode) {
+      currentEnv = mode;
+      roomGroup.visible = mode === 'ROOM';
+      terraceGroup.visible = mode === 'TERRACE';
+      tpsGroup.visible = mode.startsWith('TPS');
+
+      if (mode === 'ROOM') {
+        scene.background.set('#1E293B');
+        scene.fog.color.set('#1E293B');
+        hemiLight.intensity = 0.85;
+        dirLight.intensity = 0.95;
+        accentLight.color.set('#FFB74D');
+        camTarget.set(0.3, 2.3, 3.6);
+        lookTarget.set(0, 1.5, -0.8);
+      } else if (mode === 'TERRACE') {
+        scene.background.set('#090D16');
+        scene.fog.color.set('#090D16');
+        hemiLight.intensity = 0.35;
+        dirLight.intensity = 0.35;
+        accentLight.color.set('#F59E0B');
+        camTarget.set(0.4, 1.9, 3.6);
+        lookTarget.set(0.1, 1.3, -0.5);
+      } else if (mode === 'TPS_QUEUE') {
+        scene.background.set('#7DD3FC');
+        scene.fog.color.set('#7DD3FC');
+        hemiLight.intensity = 1.05;
+        dirLight.intensity = 1.1;
+        camTarget.set(-2.2, 2.2, 7.6);
+        lookTarget.set(-2.0, 1.1, 2.5);
+      } else if (mode === 'TPS_KPPS') {
+        scene.background.set('#7DD3FC');
+        scene.fog.color.set('#7DD3FC');
+        camTarget.set(-1.5, 2.1, 3.3);
+        lookTarget.set(-1.5, 1.0, 0.2);
+      } else if (mode === 'TPS_BILIK') {
+        scene.background.set('#7DD3FC');
+        scene.fog.color.set('#7DD3FC');
+        bilikZoomOffset = 0;
+        bilikPanX = 0;
+        bilikPanZ = 0;
+        updateBilikCamera();
+      } else if (mode === 'TPS_BOX') {
+        scene.background.set('#7DD3FC');
+        scene.fog.color.set('#7DD3FC');
+        camTarget.set(0.45, 2.15, 3.65);
+        lookTarget.set(0.45, 1.15, 1.8);
+      } else if (mode === 'TPS_INK') {
+        scene.background.set('#7DD3FC');
+        scene.fog.color.set('#7DD3FC');
+        camTarget.set(1.38, 1.68, 2.95);
+        lookTarget.set(1.26, 1.08, 1.8);
+      }
+    }
+
+    function updateCalendarDay(hMinusText) {
+      if (!countdownSignCtx) return;
+      const x = countdownSignCtx;
+      x.fillStyle = '#FFFFFF'; x.fillRect(0, 68, 512, 188);
+      x.fillStyle = '#0F172A'; x.font = 'bold 84px sans-serif'; x.textAlign = 'center';
+      x.fillText(hMinusText, 256, 180);
+      countdownSignTex.needsUpdate = true;
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+      if (currentEnv !== 'TPS_BILIK') return;
+      isPointerDownOnCanvas = true;
+      dragMoved = false;
+      downX = lastPanX = e.clientX;
+      downY = lastPanY = e.clientY;
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (currentEnv === 'TPS_BILIK' && isPointerDownOnCanvas) {
+        const totalDist = Math.hypot(e.clientX - downX, e.clientY - downY);
+        if (totalDist > 8) {
+          dragMoved = true;
+          const dx = e.clientX - lastPanX;
+          const dy = e.clientY - lastPanY;
+          bilikPanX = Math.max(-0.65, Math.min(0.65, bilikPanX - dx * 0.0028));
+          bilikPanZ = Math.max(-0.45, Math.min(0.45, bilikPanZ - dy * 0.0028));
+          updateBilikCamera();
+        }
+        lastPanX = e.clientX;
+        lastPanY = e.clientY;
+        return;
+      }
+
+      if (!nailGroup.visible) return;
+      const rect = canvas.getBoundingClientRect();
+      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObject(ballotMesh);
+      if (hits.length > 0) {
+        nailTargetPos.set(hits[0].point.x, 1.12, hits[0].point.z);
+      }
+    });
+
+    canvas.addEventListener('pointerup', (e) => {
+      const wasDrag = dragMoved;
+      isPointerDownOnCanvas = false;
+      dragMoved = false;
+      if (wasDrag) return;
+
+      if (typeof StoryEngine !== 'undefined' && StoryEngine.bilikPhase === 'FOLDED') {
+        const rect = canvas.getBoundingClientRect();
+        pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointer, camera);
+        if (raycaster.intersectObject(foldedBallotMesh).length > 0) {
+          StoryEngine.unfoldBallot();
+        }
+        return;
+      }
+
+      if (!nailGroup.visible || typeof StoryEngine === 'undefined' || StoryEngine.bilikPhase !== 'VOTING') return;
+      const rect = canvas.getBoundingClientRect();
+      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObject(ballotMesh);
+      if (hits.length > 0) {
+        nailTargetPos.set(hits[0].point.x, 1.12, hits[0].point.z);
+        nailPlunge = 1.0;
+        StoryEngine.registerPunch(hits[0].uv);
+      }
+    });
+
+    canvas.addEventListener('wheel', (e) => {
+      if (currentEnv !== 'TPS_BILIK') return;
+      e.preventDefault();
+      bilikZoomOffset = Math.max(-1.2, Math.min(1.6, bilikZoomOffset + e.deltaY * 0.0018));
+      updateBilikCamera();
+    }, { passive: false });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      if (currentEnv === 'TPS_BILIK') updateBilikCamera();
+    });
+
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const t = clock.elapsedTime;
+
+      camera.position.lerp(camTarget, 1 - Math.exp(-5.0 * dt));
+      lookCurrent.lerp(lookTarget, 1 - Math.exp(-5.0 * dt));
+      camera.lookAt(lookCurrent);
+
+      if (bangJekGroup && terraceGroup.visible) {
+        bangJekGroup.position.y = 0.3 + Math.sin(t * 2) * 0.015;
+      }
+      if (kppsArm && tpsGroup.visible) {
+        kppsArm.rotation.y = Math.sin(t * 1.4) * 0.08;
+      }
+      if (nailGroup.visible) {
+        nailGroup.position.x += (nailTargetPos.x - nailGroup.position.x) * 0.35;
+        nailGroup.position.z += (nailTargetPos.z - nailGroup.position.z) * 0.35;
+        if (nailPlunge > 0) {
+          nailPlunge = Math.max(0, nailPlunge - dt * 5.5);
+          nailGroup.position.y = 1.12 - Math.sin(nailPlunge * Math.PI) * 0.16;
+        } else {
+          nailGroup.position.y = 1.12 + Math.sin(t * 4) * 0.012;
+        }
+      }
+      if (boxSlotBallot && boxSlotBallot.visible) {
+        if (boxDropActive && boxSlotBallot.position.y > 0.84) {
+          boxSlotBallot.position.y = Math.max(0.84, boxSlotBallot.position.y - dt * 1.15);
+        } else if (!boxDropActive) {
+          boxSlotBallot.position.y = 1.62 + Math.sin(t * 3.5) * 0.03;
+        }
+      }
+      if (inkHandGroup && inkHandGroup.visible && inkDipAnim > 0) {
+        inkDipAnim = Math.max(0, inkDipAnim - dt * 1.1);
+        const dip = Math.sin(inkDipAnim * Math.PI);
+        inkHandGroup.position.y = 1.46 - dip * 0.36;
+        if (inkDipAnim < 0.55) {
+          const tip = inkHandGroup.getObjectByName('pinkyTip');
+          const coat = inkHandGroup.getObjectByName('pinkyInkCoat');
+          if (tip) tip.material.color.set('#5B21B6');
+          if (coat) coat.material.color.set('#5B21B6');
+        }
+      }
+
+      renderer.render(scene, camera);
+    }
+    setEnvironment('ROOM');
+    animate();
+
+    return {
+      setEnvironment,
+      updateCalendarDay,
+      adjustBilikZoom(delta) {
+        SoundEngine.click();
+        bilikZoomOffset = Math.max(-1.2, Math.min(1.6, bilikZoomOffset + delta));
+        updateBilikCamera();
+      },
+      resetBilikView() {
+        SoundEngine.click();
+        bilikZoomOffset = 0;
+        bilikPanX = 0;
+        bilikPanZ = 0;
+        updateBilikCamera();
+      },
+      showFoldedBallot(show) {
+        foldedBallotMesh.visible = show;
+        ballotMesh.visible = !show;
+        nailGroup.visible = false;
+      },
+      showOpenBallot(condition, punches) {
+        foldedBallotMesh.visible = false;
+        ballotMesh.visible = true;
+        nailGroup.visible = true;
+        redrawBallot(condition, punches);
+        updateBilikCamera();
+      },
+      updateBallotPunches(condition, punches) {
+        redrawBallot(condition, punches);
+      },
+      prepareBallotAboveBox() {
+        nailGroup.visible = false;
+        boxDropActive = false;
+        boxSlotBallot.position.set(0.42, 1.62, 1.8);
+        boxSlotBallot.visible = true;
+      },
+      dropBallotInBox() {
+        boxSlotBallot.visible = true;
+        boxDropActive = true;
+      },
+      showPinkyHand() {
+        inkHandGroup.visible = true;
+        inkHandGroup.position.y = 1.46;
+      },
+      dipFingerInk() {
+        inkHandGroup.visible = true;
+        inkDipAnim = 1.0;
+      },
+      resetDay7Props() {
+        foldedBallotMesh.visible = true;
+        ballotMesh.visible = false;
+        nailGroup.visible = false;
+        boxDropActive = false;
+        boxSlotBallot.visible = false;
+        boxSlotBallot.position.set(0.42, 1.62, 1.8);
+        inkHandGroup.visible = false;
+        inkDipAnim = 0;
+        const tip = inkHandGroup.getObjectByName('pinkyTip');
+        const coat = inkHandGroup.getObjectByName('pinkyInkCoat');
+        if (tip) tip.material.color.set('#E0AC69');
+        if (coat) coat.material.color.set('#E0AC69');
+      }
+    };
+  } catch (err) {
+    console.warn('WebGL fallback active:', err);
+    return noop;
+  }
+})();
+
+/* ============================================================================
+   4. MASCOT SVG GENERATOR ("Sura")
+   ============================================================================ */
+function getMascotSVG(pose = 'smile') {
+  const brow = pose === 'alert'
+    ? `<path d="M26 32 L38 36 M64 32 L52 36" stroke="#1E293B" stroke-width="3.5" stroke-linecap="round"/>`
+    : `<path d="M26 33 Q32 29 38 33 M52 33 Q58 29 64 33" fill="none" stroke="#1E293B" stroke-width="3" stroke-linecap="round"/>`;
+  const mouth = pose === 'alert'
+    ? `<circle cx="45" cy="52" r="5" fill="#B71C1C"/>`
+    : `<path d="M37 50 Q45 58 53 50" fill="none" stroke="#1E293B" stroke-width="3.2" stroke-linecap="round"/>`;
+  const extra = pose === 'thumb'
+    ? `<text x="72" y="28" font-size="20">👍</text>`
+    : pose === 'alert'
+      ? `<text x="72" y="28" font-size="20">⚠️</text>`
+      : `<text x="72" y="28" font-size="20">✨</text>`;
+
+  return `<svg viewBox="0 0 96 96" width="60" height="60" xmlns="http://www.w3.org/2000/svg">
+    <rect x="16" y="18" width="58" height="62" rx="14" fill="#FFFFFF" stroke="#0F172A" stroke-width="3.5"/>
+    <rect x="28" y="12" width="34" height="8" rx="4" fill="#B71C1C"/>
+    <rect x="16" y="60" width="58" height="20" rx="8" fill="#00838F"/>
+    <circle cx="33" cy="41" r="4.5" fill="#0F172A"/>
+    <circle cx="57" cy="41" r="4.5" fill="#0F172A"/>
+    ${brow}
+    ${mouth}
+    <path d="M38 69 L44 74 L54 64" fill="none" stroke="#FBC02D" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+    ${extra}
+  </svg>`;
+}
+
+/* ============================================================================
+   5. STORY ENGINE
+   ============================================================================ */
+const DAMAGED_LABELS = {
+  SOBEK: 'sobek pada bagian tepi',
+  KUSUT: 'kusut dan terlipat parah',
+  BERLUBANG: 'sudah berlubang sebelum dicoblos',
+  BURAM: 'cetakan buram / berbayang tidak jelas',
+  NODA: 'memiliki noda tinta yang mengganggu kejelasan'
+};
+
+const StoryEngine = {
+  activeSteps: [],
+  stepIndex: 0,
+  swipeSubIndex: 0,
+  stats: { integrity: 50, literacy: 50, participation: 50 },
+  flags: {
+    navigasiRantau: false,
+    factDay2: false,
+    factDay3: false,
+    factDay4: 0,
+    resistedPressure: false,
+    rejectedMoney: false,
+    sahabatInklusi: false,
+    replacedDamagedBallot: false,
+    eksekutorPresisi: false
+  },
+  voteStatus: 'SAH',
+  lastEvalResult: null,
+  bilikPhase: 'IDLE',
+  bilikTimer: 30,
+  bilikInterval: null,
+  ballotCondition: 'NORMAL',
+  replacementsUsed: 0,
+  punches: [],
+  pendingModalCallback: null,
+
+  buildRandomizedStory() {
+    const letters = ['A', 'B', 'C'];
+    const shuffledPre = shuffleArray(BASE_PRE_TPS_SCENARIOS).map((sc, idx) => {
+      const cloned = {
+        ...sc,
+        day: idx + 1,
+        hMinus: `H-${6 - idx}`
+      };
+      if (cloned.choices) {
+        cloned.choices = shuffleArray(cloned.choices).map((ch, cIdx) => ({
+          ...ch,
+          id: letters[cIdx]
+        }));
+      }
+      if (cloned.cards) {
+        cloned.cards = shuffleArray(cloned.cards);
+      }
+      return cloned;
+    });
+
+    const day7 = {
+      ...DAY_7_STEP,
+      choices: shuffleArray(DAY_7_STEP.choices).map((ch, cIdx) => ({
+        ...ch,
+        id: letters[cIdx]
+      }))
+    };
+
+    return [...shuffledPre, day7];
+  },
+
+  start() {
+    SoundEngine.click();
+    this.activeSteps = this.buildRandomizedStory();
+    this.stepIndex = 0;
+    this.swipeSubIndex = 0;
+    this.stats = { integrity: 50, literacy: 50, participation: 50 };
+    this.flags = {
+      navigasiRantau: false, factDay2: false, factDay3: false, factDay4: 0,
+      resistedPressure: false, rejectedMoney: false, sahabatInklusi: false,
+      replacedDamagedBallot: false, eksekutorPresisi: false
+    };
+    this.voteStatus = 'SAH';
+    this.lastEvalResult = null;
+    this.bilikPhase = 'IDLE';
+    this.replacementsUsed = 0;
+    this.pendingModalCallback = null;
+    clearInterval(this.bilikInterval);
+    World3D.resetDay7Props();
+
+    showScreen('screen-story');
+    document.getElementById('story-hud').style.display = 'block';
+    document.getElementById('story-card-stage').style.display = 'flex';
+    document.getElementById('btn-home-quick').style.display = 'flex';
+    document.getElementById('bilik-hud').classList.remove('active');
+    document.getElementById('bilik-zoom-bar').classList.remove('active');
+    this.updateHUD();
+    this.renderStep();
+  },
+
+  clamp(v) { return Math.max(0, Math.min(100, v)); },
+
+  applyImpact(imp) {
+    this.stats.integrity = this.clamp(this.stats.integrity + (imp.integrity || 0));
+    this.stats.literacy = this.clamp(this.stats.literacy + (imp.literacy || 0));
+    this.stats.participation = this.clamp(this.stats.participation + (imp.participation || 0));
+    this.updateHUD();
+  },
+
+  updateHUD() {
+    const step = this.activeSteps[this.stepIndex] || this.activeSteps[this.activeSteps.length - 1];
+    document.getElementById('hud-day').textContent = `HARI ${step.day}/7 • ${step.hMinus}`;
+    document.getElementById('hud-location').textContent = step.location;
+
+    const map = [
+      ['integrity', this.stats.integrity],
+      ['literacy', this.stats.literacy],
+      ['participation', this.stats.participation]
+    ];
+    map.forEach(([key, val]) => {
+      document.getElementById(`val-${key}`).textContent = val;
+      const bar = document.getElementById(`bar-${key}`);
+      bar.style.width = `${val}%`;
+      bar.style.backgroundColor = val < 40 ? '#EF4444' : val < 70 ? '#F59E0B' : '#22C55E';
+    });
+  },
+
+  renderStep() {
+    if (this.stepIndex >= this.activeSteps.length) {
+      this.startDay7TPSFlow();
+      return;
+    }
+
+    const step = this.activeSteps[this.stepIndex];
+    World3D.setEnvironment(step.sceneMode);
+    if (step.day <= 6) World3D.updateCalendarDay(step.hMinus);
+    this.updateHUD();
+    SoundEngine.ping();
+
+    const card = document.getElementById('unified-story-card');
+
+    if (step.uiType === 'swipe_cards') {
+      this.renderSwipeCard(step);
+      return;
+    }
+
+    const videoHTML = step.uiType === 'social_feed' ? `
+      <div class="video-snippet-box">
+        <div style="min-width:0;">
+          <span class="video-tag">${step.mediaBadge}</span>
+          <div style="font-size:14.5px;font-weight:800;line-height:1.25;">${step.mediaHeadline}</div>
+        </div>
+        <div style="font-size:11px;opacity:0.88;white-space:nowrap;flex-shrink:0;text-align:right;">▶ 00:12<br>48,2 rb tayangan</div>
+      </div>
+    ` : '';
+
+    card.innerHTML = `
+      <div class="card-header-row">
+        <div class="speaker-wrap">
+          <div class="app-badge-dot" style="background:${step.avatarColor};">${step.avatarText}</div>
+          <div style="min-width:0;">
+            <span class="speaker-pill">${step.appTitle}</span>
+            <div class="channel-sub">${step.appSub}</div>
+          </div>
+        </div>
+        ${step.factCheck ? `<button class="btn btn-teal btn-sm" style="flex-shrink:0;" onclick="StoryEngine.openFactCheck()">🔍 Cek Fakta</button>` : ''}
+      </div>
+
+      <div class="question-scroll-box" id="question-scroll-box">
+        <div class="question-sender-meta">
+          <span>${step.sender}</span>
+          <span style="color:#64748B;">${step.clock}</span>
+        </div>
+        ${videoHTML}
+        <p class="question-main-text">${step.message.replace(/\n/g, '<br>')}</p>
+      </div>
+
+      <div class="choices-section">
+        <div class="choices-label">Pilih Tanggapanmu:</div>
+        <div class="dialogue-choices" id="unified-choices"></div>
+      </div>
+    `;
+
+    const qBox = document.getElementById('question-scroll-box');
+    if (qBox) qBox.scrollTop = 0;
+
+    const choicesEl = document.getElementById('unified-choices');
+    step.choices.forEach(c => {
+      const btn = document.createElement('button');
+      btn.className = 'choice-btn';
+      btn.innerHTML = `<strong>[${c.id}]</strong> ${c.text}`;
+      btn.onclick = () => this.selectChoice(c);
+      choicesEl.appendChild(btn);
+    });
+  },
+
+  renderSwipeCard(step) {
+    const cardData = step.cards[this.swipeSubIndex];
+    const card = document.getElementById('unified-story-card');
+
+    card.innerHTML = `
+      <div class="card-header-row">
+        <div class="speaker-wrap">
+          <div class="app-badge-dot" style="background:${step.avatarColor};">${step.avatarText}</div>
+          <div style="min-width:0;">
+            <span class="speaker-pill">${step.appTitle}</span>
+            <div class="channel-sub">Kartu Investigasi ${this.swipeSubIndex + 1} dari ${step.cards.length}</div>
+          </div>
+        </div>
+        <button class="btn btn-teal btn-sm" style="flex-shrink:0;" onclick="StoryEngine.openSwipeFactCheck()">🔍 Cek Fakta</button>
+      </div>
+
+      <div class="question-scroll-box" style="display:flex;align-items:center;">
+        <div class="swipe-card" id="active-swipe-card">
+          <div class="swipe-stamp hoax" id="stamp-hoax">HOAKS!</div>
+          <div class="swipe-stamp valid" id="stamp-valid">FAKTA VALID</div>
+          <div style="font-size:11.5px;font-weight:800;color:var(--teal);text-transform:uppercase;margin-bottom:6px;">Sumber: ${cardData.source}</div>
+          <p class="question-main-text">"${cardData.claim}"</p>
+          <div style="font-size:12px;color:#64748B;text-align:center;border-top:1px dashed #CBD5E1;margin-top:10px;padding-top:8px;">
+            👈 Geser Kiri jika HOAKS • Geser Kanan jika FAKTA 👉
+          </div>
+        </div>
+      </div>
+
+      <div class="choices-section">
+        <div class="swipe-actions">
+          <button class="btn btn-primary btn-sm" onclick="StoryEngine.resolveSwipe(false)">⬅️ HOAKS</button>
+          <button class="btn btn-teal btn-sm" onclick="StoryEngine.openSwipeFactCheck()">🔍 Cek</button>
+          <button class="btn btn-green btn-sm" onclick="StoryEngine.resolveSwipe(true)">FAKTA ➡️</button>
+        </div>
+      </div>
+    `;
+
+    const cardEl = document.getElementById('active-swipe-card');
+    let startX = 0, dx = 0, dragging = false;
+    cardEl.addEventListener('pointerdown', e => {
+      startX = e.clientX;
+      dragging = true;
+      if (cardEl.setPointerCapture) cardEl.setPointerCapture(e.pointerId);
+    });
+    cardEl.addEventListener('pointermove', e => {
+      if (!dragging) return;
+      dx = e.clientX - startX;
+      cardEl.style.transform = `translateX(${dx}px) rotate(${dx * 0.05}deg)`;
+      document.getElementById('stamp-hoax').style.opacity = dx < -25 ? Math.min(1, (-dx - 25) / 70) : 0;
+      document.getElementById('stamp-valid').style.opacity = dx > 25 ? Math.min(1, (dx - 25) / 70) : 0;
+    });
+    cardEl.addEventListener('pointerup', () => {
+      if (!dragging) return;
+      dragging = false;
+      if (dx < -75) {
+        this.resolveSwipe(false);
+      } else if (dx > 75) {
+        this.resolveSwipe(true);
+      } else {
+        cardEl.style.transform = '';
+        document.getElementById('stamp-hoax').style.opacity = 0;
+        document.getElementById('stamp-valid').style.opacity = 0;
+      }
+      dx = 0;
+    });
+  },
+
+  openSwipeFactCheck() {
+    SoundEngine.scan();
+    const cardData = this.activeSteps[this.stepIndex].cards[this.swipeSubIndex];
+    const badge = document.getElementById('fc-badge');
+    badge.textContent = cardData.isValid ? 'TERVERIFIKASI FAKTA RESMI' : 'TERINDIKASI DISINFORMASI';
+    badge.style.background = cardData.isValid ? '#E8F5E9' : '#FFEBEE';
+    badge.style.color = cardData.isValid ? '#2E7D32' : '#B71C1C';
+    document.getElementById('fc-text').textContent = cardData.factText;
+    document.getElementById('modal-factcheck').classList.add('active');
+  },
+
+  resolveSwipe(chosenValid) {
+    const step = this.activeSteps[this.stepIndex];
+    const cardData = step.cards[this.swipeSubIndex];
+    const isCorrect = chosenValid === cardData.isValid;
+    if (isCorrect) {
+      SoundEngine.success();
+      this.flags.factDay4++;
+      this.applyImpact({ literacy: 5, participation: 5 });
+    } else {
+      SoundEngine.warning();
+      this.applyImpact({ literacy: -10 });
+    }
+    this.swipeSubIndex++;
+
+    this.showMascotModal({
+      pose: isCorrect ? 'thumb' : 'alert',
+      title: isCorrect ? 'Klasifikasi Tepat!' : 'Waspada Misinformasi!',
+      reply: null,
+      feedback: isCorrect ? cardData.correctFeedback : cardData.wrongFeedback,
+      impact: isCorrect ? { literacy: 5, participation: 5 } : { literacy: -10 },
+      onDone: () => {
+        if (this.swipeSubIndex < step.cards.length) {
+          this.renderSwipeCard(step);
+        } else {
+          this.stepIndex++;
+          this.renderStep();
+        }
+      }
+    });
+  },
+
+  openFactCheck() {
+    SoundEngine.scan();
+    const fc = this.activeSteps[this.stepIndex].factCheck;
+    const badge = document.getElementById('fc-badge');
+    badge.textContent = fc.status;
+    badge.style.background = '#F1F5F9';
+    badge.style.color = fc.color;
+    document.getElementById('fc-text').textContent = fc.text;
+    document.getElementById('modal-factcheck').classList.add('active');
+  },
+
+  closeFactCheck() {
+    SoundEngine.click();
+    document.getElementById('modal-factcheck').classList.remove('active');
+  },
+
+  selectChoice(choice) {
+    if (choice.impact.integrity < 0 || choice.impact.literacy < 0) {
+      SoundEngine.warning();
+    } else {
+      SoundEngine.success();
+    }
+
+    this.applyImpact(choice.impact);
+    if (choice.unlockFlag) this.flags[choice.unlockFlag] = true;
+    if (choice.factKey === 'day2') this.flags.factDay2 = true;
+    if (choice.factKey === 'day3') this.flags.factDay3 = true;
+
+    this.showMascotModal({
+      pose: choice.mascotPose || 'smile',
+      title: (choice.impact.integrity < 0 || choice.impact.literacy < 0) ? 'Catatan Penting Sura!' : 'Langkah Cerdas!',
+      reply: choice.reply,
+      feedback: choice.feedback,
+      impact: choice.impact,
+      onDone: () => {
+        this.stepIndex++;
+        this.renderStep();
+      }
+    });
+  },
+
+  showMascotModal({ pose, title, reply, feedback, impact, onDone }) {
+    document.getElementById('mascot-svg-slot').innerHTML = getMascotSVG(pose);
+    document.getElementById('mascot-title').textContent = title;
+    const replyEl = document.getElementById('mascot-reply');
+    if (reply) {
+      replyEl.style.display = 'block';
+      replyEl.textContent = reply;
+    } else {
+      replyEl.style.display = 'none';
+    }
+    document.getElementById('mascot-feedback').textContent = feedback;
+
+    const deltasEl = document.getElementById('mascot-deltas');
+    deltasEl.innerHTML = '';
+    const labels = { integrity: 'Integritas', literacy: 'Literasi', participation: 'Partisipasi' };
+    Object.entries(impact || {}).forEach(([k, v]) => {
+      if (!v) return;
+      const chip = document.createElement('span');
+      chip.className = `delta-chip ${v > 0 ? 'delta-pos' : 'delta-neg'}`;
+      chip.textContent = `${v > 0 ? '+' : ''}${v} ${labels[k]}`;
+      deltasEl.appendChild(chip);
+    });
+
+    this.pendingModalCallback = onDone;
+    document.getElementById('modal-mascot').classList.add('active');
+  },
+
+  continueAfterFeedback() {
+    SoundEngine.click();
+    document.getElementById('modal-mascot').classList.remove('active');
+    if (this.pendingModalCallback) {
+      const cb = this.pendingModalCallback;
+      this.pendingModalCallback = null;
+      cb();
+    }
+  },
+
+  /* --- DAY 7: TPS 04 3D MINI-GAME FLOW --- */
+  startDay7TPSFlow() {
+    document.getElementById('story-hud').style.display = 'none';
+    document.getElementById('story-card-stage').style.display = 'none';
+
+    World3D.setEnvironment('TPS_KPPS');
+    World3D.resetDay7Props();
+    this.bilikPhase = 'KPPS';
+
+    const pool = ['NORMAL', 'NORMAL', 'NORMAL', 'SOBEK', 'KUSUT', 'BERLUBANG', 'BURAM', 'NODA'];
+    this.ballotCondition = pool[Math.floor(Math.random() * pool.length)];
+    this.replacementsUsed = 0;
+    this.punches = [];
+    this.bilikTimer = 30;
+
+    const hud = document.getElementById('bilik-hud');
+    hud.classList.add('active');
+    document.getElementById('bilik-zoom-bar').classList.remove('active');
+    document.getElementById('bilik-step-title').textContent = '🪪 MEJA PENDAFTARAN KPPS 4';
+    document.getElementById('bilik-timer').textContent = 'TAHAP 1/5';
+    document.getElementById('bilik-subtitle').textContent = 'KPPS 4: "Selamat pagi! Silakan tunjukkan KTP-el & formulir C-Pemberitahuan Anda."';
+    document.getElementById('bilik-hint').textContent = 'Serahkan dokumen identitas Anda untuk mengambil surat suara.';
+    document.getElementById('bilik-buttons').innerHTML = `
+      <button class="btn btn-primary" onclick="StoryEngine.enterBilikSuara()">🪪 Tunjukkan KTP-el & C-Pemberitahuan</button>
+    `;
+  },
+
+  enterBilikSuara() {
+    SoundEngine.click();
+    World3D.setEnvironment('TPS_BILIK');
+    World3D.showFoldedBallot(true);
+    this.bilikPhase = 'FOLDED';
+    document.getElementById('bilik-zoom-bar').classList.add('active');
+    document.getElementById('bilik-step-title').textContent = '🗳️ BILIK SUARA 3D';
+    document.getElementById('bilik-timer').textContent = '⏱️ 00:30';
+    document.getElementById('bilik-subtitle').textContent = 'Periksa kondisi surat suara secara menyeluruh (normal/sobek/kusut/berlubang/buram/noda) sebelum mencoblos!';
+    document.getElementById('bilik-hint').textContent = 'Ketuk surat suara terlipat di meja (atau tekan tombol) untuk membukanya.';
+    document.getElementById('bilik-buttons').innerHTML = `
+      <button class="btn btn-teal" onclick="StoryEngine.unfoldBallot()">📄 Buka Lipatan Surat Suara</button>
+    `;
+  },
+
+  unfoldBallot() {
+    if (this.bilikPhase !== 'FOLDED') return;
+    SoundEngine.paper();
+    this.bilikPhase = 'VOTING';
+    World3D.showOpenBallot(this.ballotCondition, this.punches);
+
+    if (this.ballotCondition === 'NORMAL') {
+      document.getElementById('bilik-subtitle').textContent = 'Surat suara tampak normal & bersih. Arahkan paku 3D dan coblos 1x di kotak pasangan calon pilihanmu!';
+      document.getElementById('bilik-hint').textContent = '📌 Ketuk/klik tepat di dalam kotak calon 01 atau 02 untuk mencoblos.';
+    } else {
+      document.getElementById('bilik-subtitle').textContent = 'Periksa seluruh permukaan surat suara! Jika terlihat rusak/cacat, segera lapor & minta ganti ke Ketua KPPS.';
+      document.getElementById('bilik-hint').textContent = '⚠️ Terdeteksi kejanggalan pada kertas suara! Kamu dapat melapor untuk menggantinya.';
+    }
+    this.renderVotingButtons();
+
+    clearInterval(this.bilikInterval);
+    this.bilikInterval = setInterval(() => {
+      this.bilikTimer--;
+      document.getElementById('bilik-timer').textContent = `⏱️ 00:${String(Math.max(0, this.bilikTimer)).padStart(2, '0')}`;
+      if (this.bilikTimer <= 0) {
+        clearInterval(this.bilikInterval);
+        this.finishVoting(true);
+      }
+    }, 1000);
+  },
+
+  renderVotingButtons() {
+    const btnRow = document.getElementById('bilik-buttons');
+    btnRow.innerHTML = '';
+
+    const needsReplacementOption = (this.ballotCondition !== 'NORMAL' || this.punches.length > 1) && this.replacementsUsed < 2;
+    if (needsReplacementOption) {
+      const reportBtn = document.createElement('button');
+      reportBtn.className = 'btn btn-gold btn-sm';
+      reportBtn.textContent = '! Lapor dan Ganti Kertas Suara';
+      reportBtn.onclick = () => this.replaceDamagedOrDoubleBallot();
+      btnRow.appendChild(reportBtn);
+    }
+
+    const doneBtn = document.createElement('button');
+    doneBtn.className = 'btn btn-green btn-sm';
+    doneBtn.textContent = `✅ Selesai & Lipat (${this.punches.length} coblosan)`;
+    doneBtn.onclick = () => this.finishVoting(false);
+    btnRow.appendChild(doneBtn);
+  },
+
+  replaceDamagedOrDoubleBallot() {
+    SoundEngine.success();
+    const wasDamaged = this.ballotCondition !== 'NORMAL';
+    this.ballotCondition = 'NORMAL';
+    this.punches = [];
+    this.replacementsUsed++;
+    if (wasDamaged) {
+      this.flags.replacedDamagedBallot = true;
+      this.applyImpact({ literacy: 5 });
+    }
+    World3D.updateBallotPunches('NORMAL', []);
+    document.getElementById('bilik-subtitle').textContent = 'Surat suara baru yang bersih & normal telah diberikan oleh Ketua KPPS!';
+    document.getElementById('bilik-hint').textContent = '✨ Sekarang coblos 1x tepat di kotak pilihanmu dengan paku 3D.';
+    this.renderVotingButtons();
+  },
+
+  registerPunch(uv) {
+    SoundEngine.pierce();
+    this.punches.push({ u: uv.x, v: uv.y });
+    World3D.updateBallotPunches(this.ballotCondition, this.punches);
+    if (this.punches.length > 1) {
+      document.getElementById('bilik-hint').textContent = `⚠️ Kamu sudah mencoblos ${this.punches.length}x! Klik "Lapor dan Ganti Kertas Suara" jika keliru, atau selesaikan.`;
+    } else {
+      document.getElementById('bilik-hint').textContent = `📌 Tercoblos (${this.punches.length}x). Klik "Selesai & Lipat" bila sudah yakin.`;
+    }
+    this.renderVotingButtons();
+  },
+
+  evaluatePunches() {
+    if (this.ballotCondition !== 'NORMAL') {
+      return {
+        valid: false,
+        reason: `Kamu tetap memakai surat suara yang rusak (${DAMAGED_LABELS[this.ballotCondition]}) tanpa melaporkannya! Padahal pemilih berhak meminta ganti surat suara rusak ke Ketua KPPS.`
+      };
+    }
+    if (this.punches.length === 0) {
+      return { valid: false, reason: 'Surat suara masih kosong (belum dicoblos sama sekali) sehingga dinyatakan TIDAK SAH.' };
+    }
+    let hitBox1 = false, hitBox2 = false, hitOutside = false;
+    this.punches.forEach(p => {
+      const inY = p.v >= 0.125 && p.v <= 0.820;
+      const in1 = inY && p.u >= 0.0586 && p.u <= 0.4590;
+      const in2 = inY && p.u >= 0.5410 && p.u <= 0.9414;
+      if (in1) hitBox1 = true;
+      else if (in2) hitBox2 = true;
+      else hitOutside = true;
+    });
+
+    if (hitBox1 && hitBox2) {
+      return { valid: false, reason: 'Kamu mencoblos pada DUA kotak pasangan calon yang berbeda! Sesuai aturan KPU, suara dinyatakan TIDAK SAH.' };
+    }
+    if (hitOutside) {
+      return { valid: false, reason: 'Coblosan mengenai area di luar kotak pasangan calon atau garis batas tengah sehingga maksud pilihan tidak jelas (TIDAK SAH).' };
+    }
+    return { valid: true, reason: 'STEMPEL HIJAU: SUARA SAH! Kamu mencoblos tepat di dalam satu kotak pasangan calon dengan alat paku resmi.' };
+  },
+
+  finishVoting(timeout) {
+    clearInterval(this.bilikInterval);
+    this.bilikPhase = 'BOX_WAIT';
+    document.getElementById('bilik-zoom-bar').classList.remove('active');
+
+    const evalResult = this.evaluatePunches();
+    this.lastEvalResult = evalResult;
+    this.voteStatus = evalResult.valid ? 'SAH' : 'TIDAK_SAH';
+    if (evalResult.valid && this.flags.replacedDamagedBallot && this.bilikTimer >= 15) {
+      this.flags.eksekutorPresisi = true;
+    }
+
+    SoundEngine.paper();
+    World3D.setEnvironment('TPS_BOX');
+    World3D.prepareBallotAboveBox();
+
+    document.getElementById('bilik-step-title').textContent = '📥 KOTAK SUARA TPS 04';
+    document.getElementById('bilik-timer').textContent = timeout ? 'WAKTU HABIS • TAHAP 3/5' : 'TAHAP 3/5';
+    document.getElementById('bilik-subtitle').textContent = 'Surat suara telah dilipat rapi. Silakan masukkan ke dalam Kotak Suara 3D terlebih dahulu!';
+    document.getElementById('bilik-hint').textContent = 'Tekan tombol di bawah untuk memasukkan surat suaramu ke dalam kotak suara.';
+    document.getElementById('bilik-buttons').innerHTML = `
+      <button class="btn btn-green" onclick="StoryEngine.insertIntoBallotBox()">📥 Masukkan Surat Suara ke Kotak Suara</button>
+    `;
+  },
+
+  insertIntoBallotBox() {
+    SoundEngine.success();
+    this.bilikPhase = 'BOX_DROPPED';
+    World3D.dropBallotInBox();
+
+    const evalResult = this.lastEvalResult;
+    if (!evalResult.valid) SoundEngine.warning();
+
+    document.getElementById('bilik-step-title').textContent = evalResult.valid ? '✅ MASUK KOTAK • SUARA SAH' : '❌ MASUK KOTAK • TIDAK SAH';
+    document.getElementById('bilik-timer').textContent = 'TAHAP 4/5';
+    document.getElementById('bilik-subtitle').textContent = evalResult.reason;
+    document.getElementById('bilik-hint').textContent = 'Surat suara berhasil masuk ke kotak! Langkah terakhir: menuju meja tinta.';
+    document.getElementById('bilik-buttons').innerHTML = `
+      <button class="btn btn-teal" onclick="StoryEngine.goToInkTable()">👉 Lanjut ke Meja Tinta Ungu</button>
+    `;
+  },
+
+  goToInkTable() {
+    SoundEngine.click();
+    this.bilikPhase = 'INK_READY';
+    World3D.setEnvironment('TPS_INK');
+    World3D.showPinkyHand();
+
+    document.getElementById('bilik-step-title').textContent = '🟣 TINTA PEMILU (JARI KELINGKING)';
+    document.getElementById('bilik-timer').textContent = 'TAHAP 5/5';
+    document.getElementById('bilik-subtitle').textContent = 'Celupkan jari kelingking tanganmu ke dalam botol tinta ungu sebagai bukti telah memilih.';
+    document.getElementById('bilik-hint').textContent = 'Tekan tombol untuk mencelupkan jari kelingking ke dalam tinta.';
+    document.getElementById('bilik-buttons').innerHTML = `
+      <button class="btn btn-primary" onclick="StoryEngine.dipInk()">🟣 Celupkan Jari Kelingking ke Tinta</button>
+    `;
+  },
+
+  dipInk() {
+    SoundEngine.fanfare();
+    this.bilikPhase = 'INK_DONE';
+    World3D.dipFingerInk();
+    document.getElementById('bilik-step-title').textContent = '🟣 JARI KELINGKING BERTINTA UNGU';
+    document.getElementById('bilik-subtitle').textContent = 'Tanda tinta resmi mencegah pemilihan ganda dan menandakan kamu telah menggunakan hak pilih.';
+    document.getElementById('bilik-hint').textContent = 'Misi 7 hari di TPS 04 Kelurahan Harapan telah selesai!';
+    document.getElementById('bilik-buttons').innerHTML = `
+      <button class="btn btn-gold" onclick="StoryEngine.showEnding()">🏆 Lihat Hasil Akhir & Lencana</button>
+    `;
+  },
+
+  showEnding() {
+    SoundEngine.fanfare();
+    document.getElementById('bilik-hud').classList.remove('active');
+    showScreen('screen-ending');
+
+    const { integrity, literacy, participation } = this.stats;
+    const avg = Math.round((integrity + literacy + participation) / 3);
+
+    let ending;
+    if (integrity < 40 || avg < 50) {
+      ending = {
+        emoji: '⛓️',
+        title: 'Suara yang Tergadaikan',
+        medal: 'Lencana Abu-abu: Pemilih Rentan Intervensi',
+        bg: 'linear-gradient(135deg, #475569, #1E293B)',
+        narrative: 'Pemilu telah usai, tetapi pilihan-pilihan kompromistis selama tujuh hari terakhir meninggalkan jejak panjang. Menerima imbalan sesaat, menyebarkan isu tanpa cek fakta, dan mengabaikan aturan kerahasiaan membuat suaramu kehilangan kemandiriannya. Jadikan pengalaman simulasi ini sebagai pelajaran berharga bahwa harga diri sebuah suara jauh lebih mahal daripada janji atau amplop sesaat.'
+      };
+    } else if (this.voteStatus !== 'SAH') {
+      ending = {
+        emoji: '⚠️',
+        title: 'Niat Baik yang Terjebak Teknis',
+        medal: 'Lencana Perunggu: Pejuang Literasi Pemula',
+        bg: 'linear-gradient(135deg, #EA580C, #9A3412)',
+        narrative: 'Sayang sekali! Kamu sudah kritis menyaring hoaks dan menjaga integritas selama seminggu terakhir. Namun, ketidaktelitian kecil saat berada di bilik suara membuat suaramu tidak dapat dihitung dalam rekapitulasi. Ingat, kepedulian politik harus dituntaskan dengan memahami tata cara teknis pencoblosan hingga surat suara masuk ke kotak dengan sah.'
+      };
+    } else if (avg >= 80 && integrity >= 80) {
+      ending = {
+        emoji: '🏆',
+        title: 'Garda Terdepan Demokrasi',
+        medal: 'Lencana Emas: Duta Demokrasi Cerdas',
+        bg: 'linear-gradient(135deg, #16A34A, #00838F)',
+        narrative: 'Selamat! Kamu tidak hanya menggunakan hak pilihmu dengan sah, tetapi juga menjadi benteng informasi bagi orang-orang di sekitarmu. Berkat ketelitianmu mematahkan hoaks di grup keluarga, membantu teman kos mengurus pindah memilih, serta ketegasanmu menolak politik uang, warga Kelurahan Harapan datang ke TPS dengan cerdas dan berintegritas. Masa depan demokrasi dimulai dari suara seperti milikmu!'
+      };
+    } else {
+      ending = {
+        emoji: '🗳️',
+        title: 'Pemilih Mandiri, Lingkungan Teruji',
+        medal: 'Lencana Perak: Pemilih Sadar Hak',
+        bg: 'linear-gradient(135deg, #0284C7, #1E40AF)',
+        narrative: 'Kerja bagus! Kamu berhasil menjaga integritas dirimu sendiri dan memastikan surat suaramu tercatat sah di bilik suara. Namun, beberapa informasi keliru yang sempat dibiarkan beredar membuat sebagian warga sekitar kurang maksimal menggunakan hak pilihnya. Di pemilu berikutnya, suaramu akan jauh lebih berdampak jika dibarengi dengan berbagi literasi kepada lingkungan terdekat.'
+      };
+    }
+
+    this.lastEnding = ending;
+    this.lastAvg = avg;
+
+    document.getElementById('ending-banner').style.background = ending.bg;
+    document.getElementById('ending-emoji').textContent = ending.emoji;
+    document.getElementById('ending-title').textContent = ending.title;
+    document.getElementById('ending-medal').textContent = ending.medal;
+    document.getElementById('ending-narrative').textContent = ending.narrative;
+    document.getElementById('end-vote-status').textContent = this.voteStatus === 'SAH' ? 'SAH ✅' : 'TIDAK SAH ❌';
+    document.getElementById('end-avg-score').textContent = avg;
+
+    const barsEl = document.getElementById('end-bars');
+    barsEl.innerHTML = [
+      ['🛡️ Integritas Diri', integrity, '#B71C1C'],
+      ['📚 Literasi Politik', literacy, '#00838F'],
+      ['🤝 Partisipasi Lingkungan', participation, '#2E7D32']
+    ].map(([lbl, val, col]) => `
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:700;margin-bottom:2px;">
+          <span>${lbl}</span><span>${val}/100</span>
+        </div>
+        <div style="height:8px;background:#E2E8F0;border-radius:999px;overflow:hidden;">
+          <div style="height:100%;width:${val}%;background:${col};border-radius:999px;"></div>
+        </div>
+      </div>
+    `).join('');
+
+    const badges = [
+      { id: 'antiHoax', icon: '🛡️', name: 'Perisai Anti-Hoaks', desc: 'Tepat di seluruh skenario cek fakta', ok: this.flags.factDay2 && this.flags.factDay3 && this.flags.factDay4 === 2 },
+      { id: 'cleanHands', icon: '💎', name: 'Tangan Bersih', desc: 'Tolak politik uang & tekanan', ok: this.flags.resistedPressure && this.flags.rejectedMoney },
+      { id: 'inclusion', icon: '♿', name: 'Sahabat Inklusi', desc: 'Bantu hak pemilih disabilitas', ok: this.flags.sahabatInklusi },
+      { id: 'rantau', icon: '🧳', name: 'Navigasi Rantau', desc: 'Arahkan Raka urus DPTb', ok: this.flags.navigasiRantau },
+      { id: 'precision', icon: '🎯', name: 'Eksekutor Presisi', desc: 'Ganti surat cacat & sah <15d', ok: this.flags.eksekutorPresisi }
+    ];
+    this.lastBadges = badges;
+    document.getElementById('badge-count').textContent = badges.filter(b => b.ok).length;
+    document.getElementById('end-badges-grid').innerHTML = badges.map(b => `
+      <div class="badge-tile ${b.ok ? 'unlocked' : ''}" style="opacity:${b.ok ? 1 : 0.45};">
+        <div style="font-size:22px;">${b.icon}</div>
+        <div style="font-weight:800;margin:2px 0;">${b.name}</div>
+        <div style="font-size:10.5px;color:#64748B;">${b.desc}</div>
+      </div>
+    `).join('');
+  }
+};
+
+window.closeFactCheck = () => StoryEngine.closeFactCheck();
+window.continueAfterFeedback = () => StoryEngine.continueAfterFeedback();
+
+/* ============================================================================
+   6. SHARE CARD 9:16 GENERATOR (HTML5 Canvas PNG Export)
+   ============================================================================ */
+function generateShareCard() {
+  SoundEngine.click();
+  const c = document.getElementById('share-canvas');
+  const x = c.getContext('2d');
+  const w = c.width, h = c.height;
+  const name = document.getElementById('player-name-input').value.trim() || 'Pemilih Muda';
+
+  const grad = x.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, '#B71C1C');
+  grad.addColorStop(0.45, '#0F172A');
+  grad.addColorStop(1, '#00838F');
+  x.fillStyle = grad;
+  x.fillRect(0, 0, w, h);
+
+  x.fillStyle = '#FFFFFF';
+  x.beginPath();
+  x.roundRect(28, 36, w - 56, h - 72, 28);
+  x.fill();
+
+  x.fillStyle = '#B71C1C';
+  x.font = 'bold 18px sans-serif';
+  x.textAlign = 'center';
+  x.fillText('SUARA CERDAS: MISI BILIK SUARA', w / 2, 86);
+
+  x.fillStyle = '#0F172A';
+  x.font = 'bold 28px sans-serif';
+  x.fillText(name, w / 2, 130);
+
+  x.fillStyle = '#FEFCE8';
+  x.strokeStyle = '#FBC02D';
+  x.lineWidth = 3;
+  x.beginPath(); x.roundRect(52, 155, w - 104, 150, 18); x.fill(); x.stroke();
+
+  x.font = '46px sans-serif';
+  x.fillText(StoryEngine.lastEnding.emoji, w / 2, 214);
+  x.fillStyle = '#0F172A';
+  x.font = 'bold 22px sans-serif';
+  x.fillText(StoryEngine.lastEnding.title, w / 2, 252);
+  x.fillStyle = '#B71C1C';
+  x.font = 'bold 15px sans-serif';
+  x.fillText(StoryEngine.lastEnding.medal, w / 2, 282);
+
+  const bars = [
+    ['Integritas Diri', StoryEngine.stats.integrity, '#B71C1C'],
+    ['Literasi Politik', StoryEngine.stats.literacy, '#00838F'],
+    ['Partisipasi Lingkungan', StoryEngine.stats.participation, '#2E7D32']
+  ];
+  bars.forEach(([lbl, val, col], idx) => {
+    const by = 345 + idx * 72;
+    x.fillStyle = '#1E293B';
+    x.font = 'bold 17px sans-serif';
+    x.textAlign = 'left';
+    x.fillText(lbl, 56, by);
+    x.textAlign = 'right';
+    x.fillText(`${val}/100`, w - 56, by);
+    x.fillStyle = '#E2E8F0';
+    x.beginPath(); x.roundRect(56, by + 10, w - 112, 20, 10); x.fill();
+    x.fillStyle = col;
+    x.beginPath(); x.roundRect(56, by + 10, Math.max(20, ((w - 112) * val) / 100), 20, 10); x.fill();
+  });
+
+  x.textAlign = 'center';
+  x.fillStyle = '#0F172A';
+  x.font = 'bold 18px sans-serif';
+  x.fillText('LENCANA PENCAPAIAN TERBUKA', w / 2, 585);
+
+  const unlocked = StoryEngine.lastBadges.filter(b => b.ok);
+  if (unlocked.length === 0) {
+    x.fillStyle = '#64748B';
+    x.font = '16px sans-serif';
+    x.fillText('Belum ada lencana khusus terbuka — coba lagi!', w / 2, 625);
+  } else {
+    unlocked.slice(0, 5).forEach((b, i) => {
+      x.fillStyle = '#F8FAFC';
+      x.beginPath(); x.roundRect(56, 602 + i * 38, w - 112, 32, 10); x.fill();
+      x.fillStyle = '#0F172A';
+      x.font = 'bold 15px sans-serif';
+      x.fillText(`${b.icon} ${b.name} — ${b.desc}`, w / 2, 623 + i * 38);
+    });
+  }
+
+  x.fillStyle = '#0F172A';
+  x.fillRect(w / 2 - 42, 800, 84, 84);
+  x.fillStyle = '#FFFFFF';
+  for (let r = 0; r < 5; r++) {
+    for (let col = 0; col < 5; col++) {
+      if ((r + col) % 2 === 0 || (r === 2 && col === 2)) {
+        x.fillRect(w / 2 - 34 + col * 14, 808 + r * 14, 10, 10);
+      }
+    }
+  }
+  x.fillStyle = '#475569';
+  x.font = 'bold 13px sans-serif';
+  x.fillText('Ayo uji literasi pemilumu di TPS 04 Virtual!', w / 2, 906);
+
+  document.getElementById('modal-share').classList.add('active');
+}
+
+function downloadShareCard() {
+  const c = document.getElementById('share-canvas');
+  const link = document.createElement('a');
+  link.download = 'suara-cerdas-hasil-misi.png';
+  link.href = c.toDataURL('image/png');
+  link.click();
+}
+
+/* ============================================================================
+   7. REAL-TIME MULTIPLAYER HUB (Cross-Device MQTT WSS + Same-Browser BroadcastChannel)
+   ============================================================================ */
+const RealtimeHub = (() => {
+  const BROKERS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt'
+  ];
+  const myId = 'u_' + Math.random().toString(36).slice(2, 10);
+  const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('suara_cerdas_quiz') : null;
+  const seenMsgIds = new Set();
+
+  let client = null;
+  let activeTopic = null;
+  let activeRoom = null;
+  let messageHandler = null;
+  let statusHandler = null;
+  let brokerIdx = 0;
+  let connectGuardTimer = null;
+  let isConnected = false;
+
+  function markSeen(id) {
+    if (!id) return false;
+    if (seenMsgIds.has(id)) return true;
+    seenMsgIds.add(id);
+    if (seenMsgIds.size > 400) {
+      const first = seenMsgIds.values().next().value;
+      seenMsgIds.delete(first);
+    }
+    return false;
+  }
+
+  function handleIncoming(rawStr) {
+    try {
+      const msg = typeof rawStr === 'string' ? JSON.parse(rawStr) : rawStr;
+      if (!msg || msg.senderId === myId) return;
+      if (activeRoom && msg.room !== activeRoom) return;
+      if (markSeen(msg.msgId)) return;
+      if (messageHandler) messageHandler(msg);
+    } catch (e) {}
+  }
+
+  if (bc) {
+    bc.onmessage = (e) => handleIncoming(e.data);
+  }
+
+  function disconnectMqtt() {
+    clearTimeout(connectGuardTimer);
+    isConnected = false;
+    if (client) {
+      try { client.end(true); } catch (e) {}
+      client = null;
+    }
+  }
+
+  function connectMqtt(room, subTopic, onStatus) {
+    disconnectMqtt();
+    activeRoom = room;
+    activeTopic = subTopic;
+    statusHandler = onStatus;
+
+    if (typeof window.mqtt === 'undefined') {
+      if (statusHandler) statusHandler('LOCAL_ONLY', '⚠️ Mode Lokal Browser (Pustaka online tidak termuat)');
+      return;
+    }
+
+    const tryBroker = (idx) => {
+      if (activeRoom !== room) return;
+      brokerIdx = idx;
+      const url = BROKERS[idx];
+      if (statusHandler) statusHandler('CONNECTING', `🟡 Menghubungkan ke server multiplayer (${idx === 0 ? 'Server 1' : 'Server Cadangan'})...`);
+
+      const c = window.mqtt.connect(url, {
+        clientId: 'sc_' + myId + '_' + Math.floor(Math.random() * 999),
+        clean: true,
+        connectTimeout: 5000,
+        reconnectPeriod: 2500
+      });
+      client = c;
+
+      connectGuardTimer = setTimeout(() => {
+        if (!isConnected && activeRoom === room) {
+          if (idx + 1 < BROKERS.length) {
+            try { c.end(true); } catch (e) {}
+            tryBroker(idx + 1);
+          } else {
+            if (statusHandler) statusHandler('OFFLINE', '🔴 Gagal konek ke server internet (hanya bisa tab browser sama)');
+          }
+        }
+      }, 5000);
+
+      c.on('connect', () => {
+        if (client !== c) return;
+        clearTimeout(connectGuardTimer);
+        isConnected = true;
+        c.subscribe(subTopic, { qos: 1 }, (err) => {
+          if (err) {
+            if (statusHandler) statusHandler('OFFLINE', '🔴 Gagal berlangganan saluran room');
+          } else {
+            if (statusHandler) statusHandler('ONLINE', '🟢 Terhubung Online! Siap lintas HP & Proyektor');
+          }
+        });
+      });
+
+      c.on('message', (topic, payload) => {
+        const txt = typeof payload === 'string' ? payload : new TextDecoder().decode(payload);
+        handleIncoming(txt);
+      });
+
+      c.on('error', () => {
+        if (!isConnected && idx + 1 < BROKERS.length && client === c) {
+          clearTimeout(connectGuardTimer);
+          try { c.end(true); } catch (e) {}
+          tryBroker(idx + 1);
+        }
+      });
+    };
+
+    tryBroker(0);
+  }
+
+  function publish(room, subChannel, data) {
+    const packet = {
+      ...data,
+      room,
+      senderId: myId,
+      msgId: myId + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6)
+    };
+    const json = JSON.stringify(packet);
+    if (bc) bc.postMessage(packet);
+    if (client && isConnected) {
+      try {
+        client.publish(`suara-cerdas-v1/room/${room}/${subChannel}`, json, { qos: 1 });
+      } catch (e) {}
+    }
+  }
+
+  return {
+    myId,
+    isOnline() { return isConnected; },
+    connectAsHost(room, onMsg, onStatus) {
+      messageHandler = onMsg;
+      connectMqtt(room, `suara-cerdas-v1/room/${room}/to-host`, onStatus);
+    },
+    connectAsPlayer(room, onMsg, onStatus) {
+      messageHandler = onMsg;
+      connectMqtt(room, `suara-cerdas-v1/room/${room}/from-host`, onStatus);
+    },
+    sendToHost(room, data) { publish(room, 'to-host', data); },
+    sendFromHost(room, data) { publish(room, 'from-host', data); },
+    disconnect() {
+      activeRoom = null;
+      messageHandler = null;
+      statusHandler = null;
+      disconnectMqtt();
+    }
+  };
+})();
+
+/* ============================================================================
+   8. MULTIPLAYER CLASSROOM QUIZ ENGINE (20 SOAL + HANDSHAKE LINTAS PERANGKAT)
+   ============================================================================ */
+const QuizEngine = {
+  roomCode: '482910',
+  role: 'SOLO', // 'SOLO' | 'HOST' | 'PLAYER'
+  hostPhase: 'LOBBY', // 'LOBBY' | 'QUESTION' | 'REVEAL' | 'END'
+  questions: [],
+  qIdx: 0,
+  score: 0,
+  streak: 0,
+  timeLeft: 15,
+  timerInt: null,
+  joinRetryInt: null,
+  joinTimeout: null,
+  joinedConfirmed: false,
+  answered: false,
+  bots: [],
+  playerName: 'Pemilih Muda',
+  playerStatusText: '',
+  hostStatusState: 'CONNECTING',
+  hostStatusText: '🟡 Menghubungkan ke server multiplayer...',
+
+  openLobby() {
+    RealtimeHub.disconnect();
+    clearInterval(this.timerInt);
+    clearInterval(this.joinRetryInt);
+    clearTimeout(this.joinTimeout);
+
+    this.playerName = document.getElementById('player-name-input').value.trim() || 'Peserta';
+    this.roomCode = String(Math.floor(100000 + Math.random() * 900000));
+    showScreen('screen-quiz');
+    document.getElementById('btn-home-quick').style.display = 'flex';
+
+    document.getElementById('quiz-container').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;">
+        <h2 style="margin:0;font-size:20px;">⚡ Mode Kuis Cepat Kelas</h2>
+        <button class="btn btn-outline btn-sm" onclick="goHome()">← Kembali</button>
+      </div>
+      <p style="font-size:13.5px;color:#64748B;margin:0 0 14px;">20 soal kepemiluan (15 detik/soal + bonus kecepatan + pembahasan kilat). Bisa dimainkan lintas HP & Proyektor!</p>
+
+      <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:16px;padding:14px;margin-bottom:14px;">
+        <label style="display:block;font-size:12px;font-weight:800;color:#475569;margin-bottom:6px;">PILIH PAKET SOAL</label>
+        <select id="quiz-pack" class="input-field" style="margin-bottom:12px;">
+          <option value="ALL">Semua 20 Soal (Kategori A–D Lengkap)</option>
+          <option value="10">10 Soal Acak Cepat (Sprint)</option>
+          <option value="A">Kategori A: Asas & Penyelenggara (5 Soal)</option>
+          <option value="B">Kategori B: Daftar Pemilih & Administrasi (5 Soal)</option>
+          <option value="C">Kategori C: Tata Cara & Keabsahan Suara (5 Soal)</option>
+          <option value="D">Kategori D: Pelanggaran & Etika Pemilih (5 Soal)</option>
+        </select>
+
+        <button class="btn btn-primary" style="width:100%;" onclick="QuizEngine.startSoloSim()">
+          🏆 Mulai Kompetisi Cepat (vs 5 Peserta Simulasi)
+        </button>
+      </div>
+
+      <div style="background:#F0FDFA;border:1px solid #99F6E4;border-radius:16px;padding:14px;">
+        <div style="font-size:12px;font-weight:800;color:#00838F;margin-bottom:8px;">📡 MODE MULTIPLAYER KELAS (PROYEKTOR ↔ HP PESERTA)</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+          <button class="btn btn-teal btn-sm" onclick="QuizEngine.openHostLobby()">🖥️ Buat Room (Proyektor)</button>
+          <button class="btn btn-outline btn-sm" onclick="QuizEngine.openJoinScreen()">📱 Gabung Room (HP Peserta)</button>
+        </div>
+        <div style="font-size:11.5px;color:#475569;">Buka di laptop proyektor untuk membuat PIN Room, lalu peserta cukup masukkan PIN di HP masing-masing (terhubung online real-time).</div>
+      </div>
+    `;
+  },
+
+  buildQuestionSet() {
+    const pack = document.getElementById('quiz-pack') ? document.getElementById('quiz-pack').value : 'ALL';
+    if (pack === 'ALL') return [...QUIZ_QUESTIONS];
+    if (pack === '10') return [...QUIZ_QUESTIONS].sort(() => Math.random() - 0.5).slice(0, 10);
+    if (pack === 'A') return QUIZ_QUESTIONS.slice(0, 5);
+    if (pack === 'B') return QUIZ_QUESTIONS.slice(5, 10);
+    if (pack === 'C') return QUIZ_QUESTIONS.slice(10, 15);
+    return QUIZ_QUESTIONS.slice(15, 20);
+  },
+
+  startSoloSim() {
+    SoundEngine.click();
+    RealtimeHub.disconnect();
+    this.role = 'SOLO';
+    this.questions = this.buildQuestionSet();
+    this.qIdx = 0;
+    this.score = 0;
+    this.streak = 0;
+    this.bots = [
+      { name: 'Raka (Kos)', score: 0 },
+      { name: 'Sari (TPS 04)', score: 0 },
+      { name: 'Dimas', score: 0 },
+      { name: 'Putri', score: 0 },
+      { name: 'Budi', score: 0 }
+    ];
+    this.renderQuestion();
+  },
+
+  /* --- HOST (LAYAR PROYEKTOR) --- */
+  openHostLobby() {
+    SoundEngine.click();
+    this.role = 'HOST';
+    this.hostPhase = 'LOBBY';
+    this.questions = this.buildQuestionSet();
+    this.qIdx = 0;
+    this.bots = [];
+    this.hostStatusState = 'CONNECTING';
+    this.hostStatusText = '🟡 Menghubungkan ke server multiplayer...';
+    this.renderHostLobby();
+
+    RealtimeHub.connectAsHost(
+      this.roomCode,
+      (msg) => this.handleHostMessage(msg),
+      (state, text) => {
+        this.hostStatusState = state;
+        this.hostStatusText = text;
+        const badge = document.getElementById('host-net-status');
+        if (badge) {
+          badge.className = `net-pill ${state === 'ONLINE' ? 'net-ok' : state === 'OFFLINE' ? 'net-err' : 'net-wait'}`;
+          badge.textContent = text;
+        }
+      }
+    );
+  },
+
+  handleHostMessage(msg) {
+    if (msg.type === 'JOIN') {
+      let existing = this.bots.find(b => b.id === msg.senderId);
+      if (!existing) {
+        existing = {
+          id: msg.senderId,
+          name: msg.name || 'Peserta',
+          score: 0,
+          human: true,
+          answeredQ: -1,
+          lastChoice: null
+        };
+        this.bots.push(existing);
+        SoundEngine.ping();
+      } else {
+        existing.name = msg.name || existing.name;
+      }
+
+      const activeQ = this.questions[this.qIdx];
+      RealtimeHub.sendFromHost(this.roomCode, {
+        type: 'JOIN_ACK',
+        targetId: msg.senderId,
+        phase: this.hostPhase,
+        qIdx: this.qIdx,
+        total: this.questions.length,
+        qText: activeQ ? activeQ.q : '',
+        opts: activeQ ? activeQ.opts : []
+      });
+
+      if (this.hostPhase === 'LOBBY') {
+        this.updateHostLobbyPlayers();
+      }
+    }
+
+    if (msg.type === 'ANSWER' && this.hostPhase === 'QUESTION' && msg.qIdx === this.qIdx) {
+      const p = this.bots.find(b => b.id === msg.senderId);
+      if (p && p.answeredQ !== this.qIdx) {
+        p.answeredQ = this.qIdx;
+        p.lastChoice = msg.choice;
+        if (msg.choice === this.questions[this.qIdx].ans) {
+          p.score += 100 + Math.round(this.timeLeft * 3.33);
+        }
+        this.updateHostAnswerCounter();
+      }
+    }
+  },
+
+  updateHostLobbyPlayers() {
+    const countEl = document.getElementById('host-players-count');
+    const listEl = document.getElementById('host-players-list');
+    if (countEl) countEl.textContent = this.bots.length;
+    if (listEl) {
+      listEl.innerHTML = this.bots.length
+        ? this.bots.map(b => `<span style="background:#E0F7FA;color:#00838F;font-weight:800;font-size:12.5px;padding:5px 11px;border-radius:999px;border:1px solid #99F6E4;">📱 ${b.name}</span>`).join('')
+        : '<span style="font-size:12.5px;color:#94A3B8;">Menunggu peserta memasukkan PIN di HP mereka...</span>';
+    }
+  },
+
+  updateHostAnswerCounter() {
+    const el = document.getElementById('host-ans-counter');
+    if (!el) return;
+    const answeredCount = this.bots.filter(b => b.answeredQ === this.qIdx).length;
+    el.textContent = `Jawaban masuk: ${answeredCount}/${this.bots.length} peserta`;
+    if (this.bots.length > 0 && answeredCount === this.bots.length) {
+      clearInterval(this.timerInt);
+      this.revealExplanation(null);
+    }
+  },
+
+  renderHostLobby() {
+    const netClass = this.hostStatusState === 'ONLINE' ? 'net-ok' : this.hostStatusState === 'OFFLINE' ? 'net-err' : 'net-wait';
+    document.getElementById('quiz-container').innerHTML = `
+      <div style="text-align:center;">
+        <div style="font-size:12px;font-weight:800;color:#00838F;">LAYAR FASILITATOR (PROYEKTOR)</div>
+        <div class="net-pill ${netClass}" id="host-net-status">${this.hostStatusText}</div>
+        <div style="font-size:12px;color:#64748B;margin-top:4px;">PIN ROOM (Ketik di HP Peserta):</div>
+        <div style="font-size:40px;font-weight:900;letter-spacing:0.08em;color:#B71C1C;margin:4px 0;">${this.roomCode.slice(0,3)}-${this.roomCode.slice(3)}</div>
+      </div>
+      <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:14px;padding:12px;margin:10px 0 14px;min-height:86px;">
+        <div style="font-size:12.5px;font-weight:800;margin-bottom:8px;">Peserta Bergabung (<span id="host-players-count">${this.bots.length}</span>):</div>
+        <div id="host-players-list" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-primary" style="flex:1;" onclick="QuizEngine.startHostQuiz()">▶️ Mulai Kuis Sekarang</button>
+        <button class="btn btn-outline" onclick="QuizEngine.openLobby()">Kembali</button>
+      </div>
+    `;
+    this.updateHostLobbyPlayers();
+  },
+
+  startHostQuiz() {
+    SoundEngine.click();
+    this.qIdx = 0;
+    this.renderQuestion();
+  },
+
+  renderQuestion() {
+    if (this.qIdx >= this.questions.length) {
+      this.renderPodium();
+      return;
+    }
+    const q = this.questions[this.qIdx];
+    this.timeLeft = 15;
+    this.answered = false;
+    if (this.role === 'HOST') {
+      this.hostPhase = 'QUESTION';
+      RealtimeHub.sendFromHost(this.roomCode, {
+        type: 'QUESTION',
+        qIdx: this.qIdx,
+        total: this.questions.length,
+        qText: q.q,
+        opts: q.opts
+      });
+    }
+
+    const shapes = ['▲', '◆', '●', '■'];
+    const hostExtra = this.role === 'HOST'
+      ? `<span>PIN: <strong style="color:#B71C1C;">${this.roomCode.slice(0,3)}-${this.roomCode.slice(3)}</strong></span>
+         <span id="host-ans-counter" style="color:#00838F;font-weight:800;">Jawaban masuk: 0/${this.bots.length} peserta</span>`
+      : `<span>Skor Kamu: <strong style="color:#0F172A;">${this.score}</strong></span>`;
+
+    document.getElementById('quiz-container').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap;">
+        <span style="font-size:12px;font-weight:800;color:#00838F;">${q.cat} • Soal ${this.qIdx + 1}/${this.questions.length}</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span style="font-size:13px;font-weight:800;background:#0F172A;color:#fff;padding:4px 10px;border-radius:999px;" id="q-timer">⏱️ 15d</span>
+          <button class="btn btn-outline btn-sm" style="padding:4px 10px;font-size:12px;" onclick="QuizEngine.openLobby()">← Kembali</button>
+        </div>
+      </div>
+      <div style="height:7px;background:#E2E8F0;border-radius:999px;overflow:hidden;margin-bottom:10px;">
+        <div id="q-timer-bar" style="height:100%;width:100%;background:#B71C1C;transition:width 1s linear;"></div>
+      </div>
+      <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:700;color:#64748B;margin-bottom:8px;">
+        ${hostExtra}
+      </div>
+      <h3 style="margin:0 0 12px;font-size:18.5px;line-height:1.45;color:#0F172A;background:#F8FAFC;padding:14px;border-radius:14px;border:1.5px solid #CBD5E1;">${q.q}</h3>
+      <div class="kahoot-grid">
+        ${q.opts.map((opt, idx) => `
+          <button class="k-btn k-${['A','B','C','D'][idx]}" id="k-opt-${idx}" onclick="QuizEngine.submitAnswer(${idx})">
+            <span style="font-size:16px;line-height:1;">${shapes[idx]}</span>
+            <span><strong>${['A','B','C','D'][idx]}.</strong> ${opt}</span>
+          </button>
+        `).join('')}
+      </div>
+      <div id="q-feedback-slot" style="margin-top:12px;">
+        ${this.role === 'HOST' ? `<button class="btn btn-outline btn-sm" onclick="QuizEngine.forceRevealHost()">⏭️ Akhiri Waktu & Lihat Pembahasan</button>` : ''}
+      </div>
+    `;
+
+    clearInterval(this.timerInt);
+    this.timerInt = setInterval(() => {
+      this.timeLeft--;
+      const tEl = document.getElementById('q-timer');
+      const bEl = document.getElementById('q-timer-bar');
+      if (tEl) tEl.textContent = `⏱️ ${Math.max(0, this.timeLeft)}d`;
+      if (bEl) bEl.style.width = `${(Math.max(0, this.timeLeft) / 15) * 100}%`;
+      if (this.timeLeft <= 0) {
+        clearInterval(this.timerInt);
+        this.revealExplanation(null);
+      }
+    }, 1000);
+  },
+
+  forceRevealHost() {
+    clearInterval(this.timerInt);
+    this.revealExplanation(null);
+  },
+
+  submitAnswer(idx) {
+    if (this.answered || this.role === 'HOST') return;
+    this.answered = true;
+    clearInterval(this.timerInt);
+    const q = this.questions[this.qIdx];
+    const correct = idx === q.ans;
+    if (correct) {
+      SoundEngine.success();
+      const speedBonus = Math.round(this.timeLeft * 3.33);
+      this.score += 100 + speedBonus;
+      this.streak++;
+    } else {
+      SoundEngine.warning();
+      this.streak = 0;
+    }
+
+    this.bots.forEach(b => {
+      if (!b.human && Math.random() < 0.72) {
+        b.score += 100 + Math.floor(Math.random() * 45);
+      }
+    });
+
+    this.revealExplanation(idx);
+  },
+
+  revealExplanation(chosenIdx) {
+    const q = this.questions[this.qIdx];
+    if (this.role === 'HOST') {
+      this.hostPhase = 'REVEAL';
+      const scoresMap = {};
+      this.bots.forEach(b => {
+        scoresMap[b.id] = { score: b.score, correct: b.answeredQ === this.qIdx && b.lastChoice === q.ans };
+      });
+      RealtimeHub.sendFromHost(this.roomCode, {
+        type: 'REVEAL',
+        qIdx: this.qIdx,
+        correctIdx: q.ans,
+        correctLetter: ['A','B','C','D'][q.ans],
+        exp: q.exp,
+        scores: scoresMap
+      });
+    }
+
+    for (let i = 0; i < 4; i++) {
+      const btn = document.getElementById(`k-opt-${i}`);
+      if (!btn) continue;
+      if (i === q.ans) btn.classList.add('correct-glow');
+      else btn.classList.add('dimmed');
+    }
+
+    const isRight = chosenIdx === q.ans;
+    const slot = document.getElementById('q-feedback-slot');
+    if (slot) {
+      slot.innerHTML = `
+        <div style="background:${this.role === 'HOST' || isRight ? '#E8F5E9' : '#FFF3E0'};border-left:4px solid ${this.role === 'HOST' || isRight ? '#2E7D32' : '#EF6C00'};padding:12px;border-radius:12px;">
+          <div style="font-weight:800;font-size:14px;margin-bottom:4px;color:#0F172A;">
+            ${this.role === 'HOST' ? '⏱️ PEMBAHASAN KILAT (Terkirim ke HP Peserta)' : (isRight ? '✅ BENAR! (+Poin Kecepatan)' : '❌ KURANG TEPAT!')}
+          </div>
+          <div style="font-size:13.5px;line-height:1.45;color:#334155;margin-bottom:8px;">${q.exp}</div>
+          <button class="btn btn-primary btn-sm" onclick="QuizEngine.nextQuestion()">Lanjutkan: Soal Berikutnya ➡️</button>
+        </div>
+      `;
+    }
+  },
+
+  nextQuestion() {
+    SoundEngine.click();
+    this.qIdx++;
+    this.renderQuestion();
+  },
+
+  renderPodium() {
+    SoundEngine.fanfare();
+    const board = this.role === 'HOST'
+      ? [...this.bots]
+      : [...this.bots, { name: `${this.playerName} (Kamu)`, score: this.score, isPlayer: true }];
+    board.sort((a, b) => b.score - a.score);
+
+    if (this.role === 'HOST') {
+      this.hostPhase = 'END';
+      RealtimeHub.sendFromHost(this.roomCode, {
+        type: 'END',
+        winner: board[0]?.name || 'Peserta',
+        board: board.map((p, idx) => ({ id: p.id, rank: idx + 1, name: p.name, score: p.score }))
+      });
+    }
+
+    document.getElementById('quiz-container').innerHTML = `
+      <div style="text-align:center;">
+        <div style="font-size:44px;">🏆</div>
+        <h2 style="margin:4px 0;">Podium Pemenang Kuis Kelas</h2>
+        <p style="font-size:13.5px;color:#64748B;margin:0 0 14px;">Peringkat akhir berdasarkan ketepatan & kecepatan menjawab.</p>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:16px;">
+        ${board.length ? board.map((p, i) => `
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-radius:12px;background:${p.isPlayer ? '#FEFCE8' : '#F8FAFC'};border:2px solid ${p.isPlayer ? '#FBC02D' : '#E2E8F0'};">
+            <span style="font-weight:800;">#${i + 1} ${p.name}</span>
+            <span style="font-weight:800;color:#B71C1C;">${p.score} pts</span>
+          </div>
+        `).join('') : '<div style="text-align:center;color:#64748B;">Belum ada peserta yang bergabung.</div>'}
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <button class="btn btn-teal" onclick="QuizEngine.openLobby()">🔄 Main Kuis Lagi</button>
+        <button class="btn btn-outline" onclick="goHome()">🏠 Menu Utama</button>
+      </div>
+    `;
+  },
+
+  /* --- PLAYER (HP PESERTA) --- */
+  openJoinScreen() {
+    SoundEngine.click();
+    RealtimeHub.disconnect();
+    this.role = 'PLAYER';
+    const defaultName = document.getElementById('player-name-input').value.trim() || 'Peserta';
+    document.getElementById('quiz-container').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:20px;">📱 Gabung Room Peserta</h2>
+        <button class="btn btn-outline btn-sm" onclick="QuizEngine.openLobby()">← Kembali</button>
+      </div>
+      <div class="input-group">
+        <label>Nama Kamu (Tampil di Layar Proyektor)</label>
+        <input id="join-player-name" class="input-field" value="${defaultName}" placeholder="Misal: Nadia" maxlength="20" />
+      </div>
+      <div class="input-group">
+        <label>Kode PIN 6 Digit dari Layar Proyektor</label>
+        <input id="join-pin" class="input-field" inputmode="numeric" placeholder="Contoh: 482910" maxlength="7" />
+      </div>
+      <button class="btn btn-teal" style="width:100%;" onclick="QuizEngine.joinAsPlayer()">🔗 Hubungkan & Gabung Room</button>
+    `;
+  },
+
+  joinAsPlayer() {
+    const nameEl = document.getElementById('join-player-name');
+    const pinEl = document.getElementById('join-pin');
+    const name = (nameEl ? nameEl.value.trim() : '') || 'Peserta';
+    const pin = (pinEl ? pinEl.value : '').replace(/\D/g, '');
+    if (pin.length !== 6) return alert('Masukkan 6 digit kode PIN Room dari layar proyektor.');
+
+    SoundEngine.click();
+    this.playerName = name;
+    this.roomCode = pin;
+    this.joinedConfirmed = false;
+    this.score = 0;
+
+    clearInterval(this.joinRetryInt);
+    clearTimeout(this.joinTimeout);
+
+    document.getElementById('quiz-container').innerHTML = `
+      <div style="text-align:center;padding:22px 10px;">
+        <div style="font-size:42px;">⏳</div>
+        <h3 style="margin:6px 0;">Menghubungkan ke Room ${pin.slice(0,3)}-${pin.slice(3)}...</h3>
+        <div class="net-pill net-wait" id="player-net-status">🟡 Mengirim permintaan gabung ke layar proyektor...</div>
+        <p style="color:#64748B;font-size:13px;margin:8px 0 16px;">Menunggu konfirmasi resmi dari layar proyektor agar namamu tercatat.</p>
+        <button class="btn btn-outline btn-sm" onclick="QuizEngine.openJoinScreen()">Batal / Ubah PIN</button>
+      </div>
+    `;
+
+    const sendJoin = () => {
+      if (this.joinedConfirmed) return;
+      RealtimeHub.sendToHost(pin, { type: 'JOIN', name: this.playerName });
+    };
+
+    RealtimeHub.connectAsPlayer(
+      pin,
+      (msg) => this.handlePlayerMessage(msg),
+      (state, text) => {
+        const el = document.getElementById('player-net-status');
+        if (el) {
+          el.className = `net-pill ${state === 'ONLINE' ? 'net-ok' : state === 'OFFLINE' ? 'net-err' : 'net-wait'}`;
+          el.textContent = state === 'ONLINE' ? '🟢 Server terhubung! Menunggu konfirmasi proyektor...' : text;
+        }
+        if (state === 'ONLINE' && !this.joinedConfirmed) {
+          sendJoin();
+        }
+      }
+    );
+
+    // Kirim via BroadcastChannel langsung & ulangi berkala sampai mendapat JOIN_ACK
+    sendJoin();
+    this.joinRetryInt = setInterval(() => {
+      if (!this.joinedConfirmed) sendJoin();
+      else clearInterval(this.joinRetryInt);
+    }, 1500);
+
+    // Jika 9 detik belum ada konfirmasi dari proyektor, tampilkan gagal (jangan klaim berhasil!)
+    this.joinTimeout = setTimeout(() => {
+      if (!this.joinedConfirmed) {
+        clearInterval(this.joinRetryInt);
+        RealtimeHub.disconnect();
+        SoundEngine.warning();
+        document.getElementById('quiz-container').innerHTML = `
+          <div style="text-align:center;padding:20px 8px;">
+            <div style="font-size:44px;">❌</div>
+            <h3 style="color:#B71C1C;margin:6px 0;">Gagal Bergabung ke Room ${pin.slice(0,3)}-${pin.slice(3)}</h3>
+            <p style="color:#475569;font-size:13.5px;line-height:1.5;margin:0 0 16px;">
+              Layar proyektor tidak merespons. Pastikan:<br>
+              1) Kode PIN 6 digit sama persis dengan di layar proyektor.<br>
+              2) Proyektor sudah berada di halaman Lobby Room.<br>
+              3) Kedua perangkat terhubung ke internet (jika beda perangkat).
+            </p>
+            <div style="display:flex;gap:8px;justify-content:center;">
+              <button class="btn btn-teal btn-sm" onclick="QuizEngine.retryJoin()">🔄 Coba Gabung Lagi</button>
+              <button class="btn btn-outline btn-sm" onclick="QuizEngine.openJoinScreen()">← Ubah PIN</button>
+            </div>
+          </div>
+        `;
+      }
+    }, 9000);
+  },
+
+  retryJoin() {
+    this.openJoinScreen();
+    const nEl = document.getElementById('join-player-name');
+    const pEl = document.getElementById('join-pin');
+    if (nEl) nEl.value = this.playerName;
+    if (pEl) pEl.value = this.roomCode;
+    this.joinAsPlayer();
+  },
+
+  handlePlayerMessage(msg) {
+    if (msg.type === 'JOIN_ACK' && msg.targetId === RealtimeHub.myId) {
+      if (!this.joinedConfirmed) {
+        this.joinedConfirmed = true;
+        clearInterval(this.joinRetryInt);
+        clearTimeout(this.joinTimeout);
+        SoundEngine.success();
+
+        if (msg.phase === 'QUESTION') {
+          this.renderPlayerController(msg.qIdx, msg.total, msg.qText, msg.opts);
+          return;
+        }
+        document.getElementById('quiz-container').innerHTML = `
+          <div style="text-align:center;padding:22px 10px;">
+            <div style="font-size:46px;">✅</div>
+            <h3 style="color:#166534;margin:6px 0;">Terhubung ke Room ${this.roomCode.slice(0,3)}-${this.roomCode.slice(3)}!</h3>
+            <div class="net-pill net-ok">📱 Terdaftar di Proyektor sebagai: ${this.playerName}</div>
+            <p style="color:#64748B;font-size:13.5px;margin:10px 0 16px;">Namamu sudah muncul di layar proyektor! Tunggu fasilitator menekan <strong>Mulai Kuis</strong>.</p>
+            <button class="btn btn-outline btn-sm" onclick="QuizEngine.openLobby()">Keluar Room</button>
+          </div>
+        `;
+      }
+    }
+
+    if (msg.type === 'QUESTION') {
+      this.joinedConfirmed = true;
+      this.qIdx = msg.qIdx;
+      this.renderPlayerController(msg.qIdx, msg.total, msg.qText, msg.opts);
+    }
+
+    if (msg.type === 'REVEAL' && msg.qIdx === this.qIdx) {
+      const myStat = msg.scores ? msg.scores[RealtimeHub.myId] : null;
+      if (myStat) this.score = myStat.score;
+      const isRight = myStat ? myStat.correct : false;
+      if (isRight) SoundEngine.success();
+      else SoundEngine.warning();
+
+      document.getElementById('quiz-container').innerHTML = `
+        <div style="text-align:center;padding:16px 8px;">
+          <div style="font-size:44px;">${isRight ? '🎉' : '📘'}</div>
+          <h3 style="margin:6px 0;color:${isRight ? '#166534' : '#B71C1C'};">${isRight ? 'Jawabanmu BENAR!' : `Jawaban Benar: ${msg.correctLetter}`}</h3>
+          <div style="font-size:14px;font-weight:800;margin-bottom:10px;">Skor Kamu Sekarang: <span style="color:#00838F;">${this.score} pts</span></div>
+          <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:12px;font-size:13.5px;line-height:1.5;color:#334155;text-align:left;margin-bottom:12px;">
+            ${msg.exp}
+          </div>
+          <div style="font-size:12.5px;color:#64748B;">Menunggu fasilitator menekan soal berikutnya...</div>
+        </div>
+      `;
+    }
+
+    if (msg.type === 'END') {
+      SoundEngine.fanfare();
+      const me = (msg.board || []).find(p => p.id === RealtimeHub.myId);
+      document.getElementById('quiz-container').innerHTML = `
+        <div style="text-align:center;padding:20px 8px;">
+          <div style="font-size:48px;">🏆</div>
+          <h2 style="margin:6px 0;">Kuis Selesai!</h2>
+          ${me ? `<p style="font-size:16px;">Peringkat Kamu: <strong>#${me.rank}</strong> • <strong>${me.score} pts</strong></p>` : ''}
+          <p style="color:#64748B;">Juara 1 di Layar Proyektor: <strong>${msg.winner}</strong></p>
+          <button class="btn btn-primary" onclick="goHome()">Kembali ke Menu</button>
+        </div>
+      `;
+    }
+  },
+
+  renderPlayerController(qIdx, total, qText = '', opts = []) {
+    SoundEngine.ping();
+    this.answered = false;
+    const shapes = ['▲', '◆', '●', '■'];
+    document.getElementById('quiz-container').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <span style="font-size:12px;font-weight:800;color:#00838F;">Soal ${qIdx + 1}/${total}</span>
+        <span style="font-size:12px;font-weight:800;">Skor: ${this.score}</span>
+      </div>
+      ${qText ? `<div style="background:#F8FAFC;border:1px solid #CBD5E1;border-radius:12px;padding:10px 12px;font-size:14px;font-weight:700;line-height:1.4;margin-bottom:10px;">${qText}</div>` : ''}
+      <div class="kahoot-grid">
+        ${['A','B','C','D'].map((l, idx) => `
+          <button class="k-btn k-${l}" onclick="QuizEngine.sendPlayerAnswer(${idx}, '${l}')">
+            <span style="font-size:16px;">${shapes[idx]}</span>
+            <span><strong>${l}.</strong> ${opts[idx] || ''}</span>
+          </button>
+        `).join('')}
+      </div>
+    `;
+  },
+
+  sendPlayerAnswer(idx, letter) {
+    if (this.answered) return;
+    this.answered = true;
+    SoundEngine.click();
+    RealtimeHub.sendToHost(this.roomCode, {
+      type: 'ANSWER',
+      qIdx: this.qIdx,
+      choice: idx,
+      name: this.playerName
+    });
+    document.getElementById('quiz-container').innerHTML = `
+      <div style="text-align:center;padding:24px 10px;">
+        <div style="font-size:40px;">📩</div>
+        <h3>Jawaban ${letter} Terkirim!</h3>
+        <p style="color:#64748B;font-size:13.5px;">Menunggu waktu habis atau hasil pembahasan dari layar proyektor...</p>
+      </div>
+    `;
+  }
+};
+
+/* ============================================================================
+   9. ENCYCLOPEDIA & NAVIGATION HELPERS
+   ============================================================================ */
+const ENCY_TABS = [
+  [
+    { t: 'Asas Pemilu (LUBER & JURDIL)', p: 'Pemilu di Indonesia dilaksanakan berdasarkan asas Langsung, Umum, Bebas, Rahasia (LUBER) serta Jujur dan Adil (JURDIL). Asas Bebas menjamin pemilih memilih tanpa paksaan, dan Rahasia melarang pemilih mendokumentasikan pilihannya di bilik suara.' },
+    { t: 'KPU, Bawaslu, DKPP & KPPS', p: 'KPU menyelenggarakan tahapan pemilu; Bawaslu mengawasi & menindak pelanggaran pemilu; DKPP memeriksa kode etik penyelenggara; sedangkan KPPS adalah petugas pelaksana langsung di TPS pada hari pemungutan suara.' },
+    { t: 'Syarat Pemilih & Netralitas TNI/Polri', p: 'Pemilih adalah WNI genap berumur 17 tahun atau lebih, sudah kawin, atau pernah kawin. Anggota TNI dan Polri aktif tidak menggunakan hak memilih demi menjaga netralitas pertahanan dan keamanan negara.' }
+  ],
+  [
+    { t: 'DPT (Daftar Pemilih Tetap)', p: 'Warga negara yang memenuhi syarat dan telah ditetapkan KPU sebagai pemilih tetap di TPS tertentu. Wajib membawa KTP-el dan formulir C-Pemberitahuan saat hadir ke TPS.' },
+    { t: 'DPTb (Daftar Pemilih Tambahan / Pindah Memilih)', p: 'Bagi pemilih terdaftar di DPT yang sedang kuliah, magang, bekerja, atau dirawat di luar domisili KTP-el. Harus mengurus formulir pindah memilih ke PPS/PPK/KPU setempat sebelum hari H dengan dokumen bukti dukung.' },
+    { t: 'DPK (Daftar Pemilih Khusus)', p: 'Pemilih yang memenuhi syarat tetapi belum terdaftar di DPT. Dapat mencoblos menggunakan KTP-el pada 1 jam terakhir (pukul 12.00–13.00 waktu setempat) di TPS sesuai alamat KTP-el selama surat suara tersedia.' },
+    { t: 'Hak Pemilih Penyandang Disabilitas', p: 'Berhak atas fasilitas aksesibel (jalur landai kursi roda, meja bilik ramah kursi roda, template Braille) serta pendampingan oleh anggota KPPS atau orang yang dipercaya dengan mengisi formulir pendampingan dan merahasiakan pilihan.' }
+  ],
+  [
+    { t: '✅ Kriteria SUARA SAH', p: '1) Surat suara ditandatangani Ketua KPPS. 2) Dicoblos menggunakan paku resmi di bilik suara. 3) Tanda coblos berada di dalam satu kotak pasangan calon (baik pada nomor urut, foto, nama, atau lebih dari satu coblosan di dalam kotak yang sama).' },
+    { t: '❌ Kriteria SUARA TIDAK SAH', p: '1) Mencoblos di dua kolom pasangan calon berbeda. 2) Mencoblos di luar kotak pasangan calon. 3) Surat suara tidak dicoblos sama sekali atau rusak/tercoret. 4) Menggunakan alat selain paku resmi sehingga merusak surat suara.' },
+    { t: 'Hak Penggantian Surat Suara Cacat', p: 'Sebelum mencoblos, periksa kondisi surat suara! Jika ditemukan sobek, kusut parah, sudah berlubang, cetakan buram, atau bernoda tinta, pemilih berhak meminta penggantian surat suara baru kepada Ketua KPPS sebanyak 1 kali.' }
+  ],
+  [
+    { t: 'Masa Tenang (3 Hari Sebelum Hari H)', p: 'Periode di mana seluruh peserta pemilu dilarang melakukan kampanye dalam bentuk apa pun agar pemilih dapat menentukan pilihan secara objektif tanpa tekanan.' },
+    { t: 'Pidana Politik Uang (Money Politics)', p: 'Sesuai UU No. 7 Tahun 2017, baik pihak pemberi maupun penerima politik uang dapat dikenai sanksi pidana penjara dan denda.' },
+    { t: 'Larangan SARA & Netralitas Aparatur', p: 'Pasal 280 ayat (1) melarang kampanye yang menghina suku, agama, ras, dan antargolongan (SARA). ASN, Kepala Desa, dan Perangkat Desa wajib netral serta dilarang membuat keputusan yang menguntungkan/merugikan peserta pemilu.' }
+  ]
+];
+
+function openEncyclopedia() {
+  SoundEngine.click();
+  showScreen('screen-encyclopedia');
+  document.getElementById('btn-home-quick').style.display = 'flex';
+  renderEncyTab(0, document.querySelector('#ency-tabs .tab-pill'));
+}
+
+function renderEncyTab(idx, btn) {
+  SoundEngine.click();
+  document.querySelectorAll('#ency-tabs .tab-pill').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  document.getElementById('ency-content').innerHTML = ENCY_TABS[idx].map(item => `
+    <div class="ency-item">
+      <h4>${item.t}</h4>
+      <p>${item.p}</p>
+    </div>
+  `).join('');
+}
+
+function showScreen(id) {
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+}
+
+function startStoryMode() {
+  StoryEngine.start();
+}
+
+function openQuizLobby() {
+  QuizEngine.openLobby();
+}
+
+function confirmBackHome() {
+  goHome();
+}
+
+function goHome() {
+  SoundEngine.click();
+  clearInterval(StoryEngine.bilikInterval);
+  clearInterval(QuizEngine.timerInt);
+  clearInterval(QuizEngine.joinRetryInt);
+  clearTimeout(QuizEngine.joinTimeout);
+  RealtimeHub.disconnect();
+  document.getElementById('bilik-hud').classList.remove('active');
+  document.getElementById('bilik-zoom-bar').classList.remove('active');
+  document.getElementById('modal-factcheck').classList.remove('active');
+  document.getElementById('modal-mascot').classList.remove('active');
+  document.getElementById('modal-share').classList.remove('active');
+  document.getElementById('btn-home-quick').style.display = 'none';
+  World3D.setEnvironment('ROOM');
+  showScreen('screen-menu');
+}
+</script>
+</body>
+</html>
+```
+
+### Cara Menguji Mode Multiplayer Proyektor ↔ HP
+1. Buka file `suara-cerdas.html` di **Laptop (Proyektor)** → klik **Mode Kuis Cepat** → klik **Buat Room (Proyektor)** → pastikan indikator berubah menjadi **`🟢 Terhubung Online!`** dan catat kode PIN 6 digit (misal `482-910`).
+2. Buka file yang sama di **HP Peserta** (pastikan HP terhubung ke internet) → klik **Mode Kuis Cepat** → klik **Gabung Room (HP Peserta)** → isi nama & PIN 6 digit → klik **Hubungkan & Gabung Room**.
+3. Setelah mendapat konfirmasi dari proyektor, nama peserta akan muncul langsung di daftar peserta layar proyektor dan layar HP akan menampilkan status **`✅ Terhubung ke Room`**.
